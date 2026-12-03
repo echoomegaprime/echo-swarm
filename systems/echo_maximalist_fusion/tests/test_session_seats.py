@@ -168,7 +168,10 @@ def test_grok_command_is_locked_down_and_the_prompt_travels_by_file(tmp_path: Pa
     assert arguments[arguments.index("--sandbox") + 1] == "strict"
     assert arguments[arguments.index("--cwd") + 1] == str(adapter.working_directory)
     assert {"--verbatim", "--disable-web-search", "--no-subagents", "--max-turns"} <= set(arguments)
-    assert "run_terminal_cmd" in arguments[arguments.index("--disallowed-tools") + 1]
+    assert arguments[arguments.index("--tools") + 1] == "todo_write"  # allowlist; "" would allow everything
+    denied = set(arguments[arguments.index("--disallowed-tools") + 1].split(","))
+    assert {"run_terminal_command", "read_file", "monitor", "use_tool", "workflow", "scheduler_create",
+            "get_command_or_subagent_output", "write", "search_replace", "Agent"} <= denied
     assert "--always-approve" not in arguments and "bypassPermissions" not in arguments
     prompt_file = call["prompt_file"]
     assert prompt_file.is_absolute() and prompt_file.parent == adapter.working_directory

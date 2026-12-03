@@ -293,9 +293,19 @@ def _with_oom_score(command: list[str], value: int | None) -> list[str]:
     return ["/bin/sh", "-c", script, "session-cli", *command]
 
 
-# Built-in Grok tool ids (Grok 1.0.96 headless guide). A name another build does not know is ignored
-# with a warning; ``dontAsk`` still refuses every tool that would need an approval.
-GROK_DISALLOWED_TOOLS = "run_terminal_cmd,read_file,grep,list_dir,write,search_replace,task"
+# Grok tools are an allowlist: ``--tools`` keeps only ``todo_write`` (no file, shell, network or media
+# effect). Checked on Grok 1.0.96 on FORGE (2026-12-03): with ``--tools todo_write`` the model lists only
+# ``todo_write`` and cannot read a file outside its directory. ``--tools ""`` is NOT empty - it leaves
+# every tool on - so the allowlist must name a tool.
+GROK_ALLOWED_TOOLS = "todo_write"
+# Second layer: the 1.0.96 built-in ids that read files, run commands, schedule or watch processes, call
+# other tools, generate media or send data out. ``dontAsk`` still refuses anything needing approval.
+GROK_DISALLOWED_TOOLS = (
+    "run_terminal_command,run_terminal_cmd,read_file,grep,list_dir,write,search_replace,task,monitor,"
+    "get_command_or_subagent_output,kill_command_or_subagent,scheduler_create,scheduler_delete,"
+    "scheduler_list,use_tool,search_tool,workflow,image_gen,image_edit,image_to_video,"
+    "reference_to_video,send_feedback,Agent"
+)
 
 
 @dataclass(slots=True)
@@ -343,6 +353,8 @@ class GrokSessionAdapter(HostSessionAdapter):
             "strict",
             "--disable-web-search",
             "--no-subagents",
+            "--tools",
+            GROK_ALLOWED_TOOLS,
             "--disallowed-tools",
             GROK_DISALLOWED_TOOLS,
             "--max-turns",
