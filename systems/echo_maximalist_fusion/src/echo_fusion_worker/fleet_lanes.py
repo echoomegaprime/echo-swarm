@@ -82,6 +82,10 @@ _OUTPUT_FLOOR_RULES: tuple[tuple[str, str, str], ...] = (
     (r"^deepseek$", r"deepseek-v4-pro|deepseek-reasoner", "2048"),
     (r"^(fireworks|together)$", r"minimax-m3", "2048"),
     (r"^fireworks$", r"nemotron-3-ultra|qwen3p8-max|gpt-oss", "2048"),
+    # Gemini thinking flash lanes: the gate does not bound thinking tokens by max_tokens, so a 512-token
+    # seat reservation is overrun (2026-12-03 run_62e628f9: gemini-2.5-flash 764 -> BudgetExceeded aborted
+    # the run; gemini-3.5-flash reached 898). This is a buffer, not a cap. flash-lite honors the cap.
+    (r"^google$", r"^gemini-(2\.5|3(\.\d+)?)-flash$", "2048"),
     # The Claude Code CLI has no max-tokens flag, so pool lanes reserve the maximum envelope.
     (r"^anthropic$", r".", "4096"),
 )
