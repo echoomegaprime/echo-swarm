@@ -1,0 +1,641 @@
+"""Subscription-CLI session seats for fleet_live (fake runners only: no CLI call, no network)."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+CORE_WHEEL = (REPO_ROOT / "systems" / "maximalist_reconstructed_core" / "vendor"
+              / "maximalist_reconstructed-0.5.3-py3-none-any.whl")
+sys.path.insert(0, str(CORE_WHEEL))
+sys.path.insert(0, str(REPO_ROOT / "systems" / "echo_maximalist_fusion" / "src"))
+
+from maximalist_reconstructed import CostTable  # noqa: E402
+from maximalist_reconstructed.control import (  # noqa: E402
+    BudgetExceeded,
+    BudgetPolicy,
+    ExecutionLedger,
+    ProviderCircuitOpen,
+    RunController,
+)
+from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest  # noqa: E402
+from maximalist_reconstructed.session_providers import SessionCommandResult  # noqa: E402
+
+from echo_fusion_worker import fleet_lanes, session_seats  # noqa: E402
+from echo_fusion_worker.portable_core import PortableCoreEngine  # noqa: E402
+from echo_fusion_worker.session_seats import (  # noqa: E402
+    BoundedSessionRunner,
+    GrokSessionAdapter,
+    OAuthOnlyGeminiSessionAdapter,
+    SessionSeatAdapter,
+    SessionSeatPlan,
+)
+
+LANES = [
+    ("openrouter", "anthropic/claude-opus-4-8", 15.0, 75.0),
+    ("openrouter", "google/gemini-3.5-flash", 0.3, 2.5),
+    ("fireworks", "accounts/fireworks/models/kimi-k2p6", 15.0, 75.0),
+    ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo", 0.88, 0.88),
+    ("together", "Qwen/Qwen2.5-72B-Instruct-Turbo", 1.2, 1.2),
+    ("cloudflare", "@cf/nvidia/nemotron-3-120b-a12b", 15.0, 75.0),
+    ("sambanova", "Meta-Llama-3.3-70B-Instruct", 0.6, 1.2),
+    ("ollama-local-forge", "echo.qwen.local.openai_chat", 0.0, 0.0),
+]
+# The 40-seat layout of this roster before session seats existed (computed on the base commit
+# 9198377): the lane of every seat, and a digest over every field of every seat, Trinity and planner.
+GOLDEN_SEAT_DIGEST = "cacb9b80b63948c01ebc1c57171575be8fab5d2a8a4601da5f2a724081af7156"
+GOLDEN_SEAT_LANES = [
+    "openrouter::anthropic/claude-opus-4-8",
+    "openrouter::google/gemini-3.5-flash",
+    "together::meta-llama/Llama-3.3-70B-Instruct-Turbo",
+    "fireworks::accounts/fireworks/models/kimi-k2p6",
+    "cloudflare::@cf/nvidia/nemotron-3-120b-a12b",
+    "ollama-local-forge::echo.qwen.local.openai_chat",
+    "together::Qwen/Qwen2.5-72B-Instruct-Turbo",
+    "openrouter::anthropic/claude-opus-4-8",
+    "openrouter::google/gemini-3.5-flash",
+    "sambanova::Meta-Llama-3.3-70B-Instruct",
+    "fireworks::accounts/fireworks/models/kimi-k2p6",
+    "cloudflare::@cf/nvidia/nemotron-3-120b-a12b",
+    "ollama-local-forge::echo.qwen.local.openai_chat",
+    "together::Qwen/Qwen2.5-72B-Instruct-Turbo",
+] * 3
+GOLDEN_SEAT_LANES = GOLDEN_SEAT_LANES[:40]
+SESSION_ENV = (
+    session_seats.SESSION_SEATS_ENV,
+    session_seats.SESSION_SEATS_PER_CLI_ENV,
+    session_seats.SESSION_CONCURRENCY_ENV,
+    session_seats.SESSION_MODELS_ENV,
+    session_seats.SESSION_TIMEOUT_ENV,
+    session_seats.SESSION_OUTPUT_ENV,
+    "MAXIMALIST_FALLBACK_CONFIG",
+    "MAXIMALIST_MAX_OUTPUT_TOKENS",
+    "MAXIMALIST_MAX_OUTPUT_PER_CALL",
+    "MAXIMALIST_REQUEST_TIMEOUT_SECONDS",
+    "MAXIMALIST_FLEET_CONCURRENCY",
+    "MAXIMALIST_PROVIDER_CONCURRENCY",
+)
+BUDGET = type("B", (), {"max_calls": 120, "max_cost_usd": 5, "max_wall_s": 1200})()
+
+
+@pytest.fixture(autouse=True)
+def _clean_environment(monkeypatch) -> None:
+    for name in SESSION_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _roster(tmp_path: Path) -> Path:
+    lanes = []
+    for provider, model, rate_in, rate_out in LANES:
+        lanes.append({"ref": fleet_lanes.lane_ref(provider, model), "provider": provider, "model": model,
+                      "family": fleet_lanes.model_family(provider, model), "input_usd_per_million": rate_in,
+                      "output_usd_per_million": rate_out,
+                      "pricing_source": "local_zero_cost" if rate_in == 0 else "published_per_token",
+                      "latency_ms": 900})
+    document = {"schema": fleet_lanes.ROSTER_SCHEMA, "generated_at": time.time(),
+                "lanes": lanes, "trinity": [lanes[0]["ref"], lanes[1]["ref"], lanes[2]["ref"]],
+                "planner": lanes[3]["ref"]}
+    path = tmp_path / "roster.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def _runtime(tmp_path: Path, monkeypatch, **environment: str) -> PortableCoreEngine:
+    monkeypatch.setenv("MAXIMALIST_FLEET_ROSTER", str(_roster(tmp_path)))
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    return PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off")
+
+
+def _seat_rows(registry) -> list[list]:
+    return [[seat.id, seat.provider, seat.model, seat.role, list(seat.domains), seat.provider_family,
+             seat.independence_group, seat.cost_class, seat.latency_class, seat.privacy_class, seat.locality]
+            for seat in (*registry.seats, *registry.trinity, registry.planner)]
+
+
+def _request(provider: str, model: str, *, prompt: str = "question", cap: int = 2048,
+             seat_id: str = "seat_02", phase: str = "independent") -> ProviderRequest:
+    return ProviderRequest(provider=provider, seat_id=seat_id, model=model, role="critic", prompt=prompt,
+                           context={}, phase=phase, max_output_tokens=cap)
+
+
+class FakeRunner:
+    """Scripted SessionCommandRunner: records every argv, never starts a process."""
+
+    def __init__(self, result: SessionCommandResult | Exception | None = None) -> None:
+        self.result = result or SessionCommandResult(0, "answer", "")
+        self.calls: list[dict] = []
+
+    async def run(self, executable, arguments, *, input_text, working_directory):
+        call = {"executable": executable, "arguments": list(arguments), "input_text": input_text,
+                "working_directory": Path(working_directory)}
+        if "--prompt-file" in arguments:
+            prompt_file = Path(arguments[arguments.index("--prompt-file") + 1])
+            call["prompt_file"] = prompt_file
+            call["prompt_file_text"] = prompt_file.read_text(encoding="utf-8")
+        self.calls.append(call)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+GROK_MODELS = ("You are logged in with grok.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n"
+               "  * grok-4.7 (default)\n  - grok-4.7-build-fast\n  - grok-4.6\n  - grok-4.5\n")
+
+
+# ------------------------------------------------------------------ Grok adapter
+def test_grok_command_is_locked_down_and_the_prompt_travels_by_file(tmp_path: Path) -> None:
+    runner = FakeRunner(SessionCommandResult(0, '  {"analysis":"ok","findings":[]}\n', "warning: x"))
+    adapter = GrokSessionAdapter(working_directory=tmp_path / "grok", runner=runner)
+    completion = asyncio.run(adapter.complete(_request("grok_session", "grok-4.6", prompt="seat prompt é")))
+    call = runner.calls[0]
+    arguments = call["arguments"]
+    assert call["executable"] == "grok" and call["input_text"] == ""
+    assert "-p" not in arguments and "--single" not in arguments  # cannot be combined with --prompt-file
+    assert arguments[arguments.index("--output-format") + 1] == "plain"
+    assert arguments[arguments.index("--model") + 1] == "grok-4.6"
+    assert arguments[arguments.index("--permission-mode") + 1] == "dontAsk"
+    assert arguments[arguments.index("--sandbox") + 1] == "strict"
+    assert arguments[arguments.index("--cwd") + 1] == str(adapter.working_directory)
+    assert {"--verbatim", "--disable-web-search", "--no-subagents", "--max-turns"} <= set(arguments)
+    assert "run_terminal_cmd" in arguments[arguments.index("--disallowed-tools") + 1]
+    assert "--always-approve" not in arguments and "bypassPermissions" not in arguments
+    prompt_file = call["prompt_file"]
+    assert prompt_file.is_absolute() and prompt_file.parent == adapter.working_directory
+    assert call["prompt_file_text"] == "seat prompt é" and not prompt_file.exists()
+    assert completion.text == '{"analysis":"ok","findings":[]}'
+    assert completion.output_tokens is None and completion.usage_source == "estimated"
+
+
+def test_grok_session_default_model_omits_the_model_flag(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    asyncio.run(GrokSessionAdapter(working_directory=tmp_path, runner=runner).complete(
+        _request("grok_session", "session-default")))
+    assert "--model" not in runner.calls[0]["arguments"]
+
+
+@pytest.mark.parametrize(("result", "retryable"), [
+    (SessionCommandResult(1, "", "You have reached your usage limit for this week."), False),
+    (SessionCommandResult(1, "Error: max turns reached", ""), False),
+    (SessionCommandResult(1, "", "HTTP 429 rate limited"), True),
+])
+def test_grok_failures_raise_provider_errors_and_remove_the_prompt_file(
+        tmp_path: Path, result: SessionCommandResult, retryable: bool) -> None:
+    runner = FakeRunner(result)
+    adapter = GrokSessionAdapter(working_directory=tmp_path, runner=runner)
+    with pytest.raises(ProviderError) as raised:
+        asyncio.run(adapter.complete(_request("grok_session", "grok-4.7")))
+    assert raised.value.retryable is retryable and "exit code 1" in str(raised.value)
+    assert not runner.calls[0]["prompt_file"].exists()
+
+
+def test_grok_empty_reply_runner_error_and_unsafe_model_are_seat_failures(tmp_path: Path) -> None:
+    with pytest.raises(ProviderError, match="no result text"):
+        asyncio.run(GrokSessionAdapter(working_directory=tmp_path, runner=FakeRunner(
+            SessionCommandResult(0, " \n", "permission required: tool was not run"))).complete(
+                _request("grok_session", "grok-4.7")))
+    failing = FakeRunner(ProviderError("grok host session call exceeded 5s and was terminated"))
+    with pytest.raises(ProviderError, match="terminated"):
+        asyncio.run(GrokSessionAdapter(working_directory=tmp_path, runner=failing).complete(
+            _request("grok_session", "grok-4.7")))
+    assert not failing.calls[0]["prompt_file"].exists()
+    unsafe = FakeRunner()
+    with pytest.raises(ProviderError, match="unsupported characters"):
+        asyncio.run(GrokSessionAdapter(working_directory=tmp_path, runner=unsafe).complete(
+            _request("grok_session", "grok-4.7; rm -rf /")))
+    assert unsafe.calls == []
+
+
+def test_grok_probe_needs_a_login_and_the_listed_model(tmp_path: Path) -> None:
+    def probe(result, model="grok-4.6") -> bool:
+        return asyncio.run(GrokSessionAdapter(working_directory=tmp_path, runner=FakeRunner(result)).probe(model))
+
+    listed = SessionCommandResult(0, GROK_MODELS, "")
+    assert probe(listed) is True and probe(listed, "session-default") is True
+    assert probe(listed, "grok-4.7") is True  # the "* grok-4.7 (default)" row
+    assert probe(listed, "grok-9") is False and probe(listed, "grok-4") is False
+    assert probe(SessionCommandResult(0, "You are not logged in.\n", "")) is False
+    assert probe(SessionCommandResult(1, GROK_MODELS, "")) is False
+    assert probe(ProviderError("host session command is unavailable: grok")) is False
+    assert probe(TimeoutError()) is False
+    runner = FakeRunner(listed)
+    asyncio.run(GrokSessionAdapter(working_directory=tmp_path, runner=runner).probe("grok-4.5"))
+    assert runner.calls[0]["arguments"] == ["models"]  # no prompt, no quota
+
+
+# ------------------------------------------------------------------ bounded runner (python as the child)
+def _python(code: str, *, timeout: float = 30.0, limit: int = 1024 * 1024, stdin: str = "",
+            cwd: Path | None = None) -> SessionCommandResult:
+    runner = BoundedSessionRunner(timeout_seconds=timeout, max_output_bytes=limit)
+    return asyncio.run(runner.run(sys.executable, ["-c", code], input_text=stdin,
+                                  working_directory=cwd or Path.cwd()))
+
+
+def test_runner_passes_stdin_and_reports_exit_code_and_streams(tmp_path: Path) -> None:
+    result = _python("import sys; data = sys.stdin.read(); print(data.upper()); print('warn', file=sys.stderr); "
+                     "sys.exit(3)", stdin="hello", cwd=tmp_path)
+    assert result.return_code == 3 and result.stdout.strip() == "HELLO" and result.stderr.strip() == "warn"
+
+
+def test_runner_does_not_pass_metered_or_gate_credentials_to_the_cli(tmp_path: Path, monkeypatch) -> None:
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "XAI_API_KEY", "GEMINI_API_KEY",
+                 "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "ECHO_SDK_API_KEY",
+                 "FUSION_SOVEREIGN_KEY_FILE", "STRIPE_SECRET"):
+        monkeypatch.setenv(name, "must-not-leak")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "subscription-login-stays")
+    monkeypatch.setenv("SESSION_SEAT_MARKER", "kept")
+    result = _python("import os, json; print(json.dumps(sorted(k for k, v in os.environ.items() "
+                     "if v in ('must-not-leak', 'subscription-login-stays', 'kept'))))", cwd=tmp_path)
+    assert json.loads(result.stdout) == ["CLAUDE_CODE_OAUTH_TOKEN", "SESSION_SEAT_MARKER"]
+
+
+def test_runner_timeout_terminates_the_cli_and_raises_a_provider_error(tmp_path: Path) -> None:
+    started = time.monotonic()
+    with pytest.raises(ProviderError, match="exceeded 1s and was terminated") as raised:
+        _python("import time; time.sleep(60)", timeout=1.0, cwd=tmp_path)
+    assert time.monotonic() - started < 20 and raised.value.retryable is False
+    assert not isinstance(raised.value, TimeoutError)
+
+
+def test_runner_bounds_output_and_reports_a_missing_command(tmp_path: Path) -> None:
+    with pytest.raises(ProviderError, match="bounded output limit"):
+        _python("import sys; sys.stdout.write('x' * 200000)", limit=4096, cwd=tmp_path)
+    with pytest.raises(ProviderError, match="unavailable"):
+        asyncio.run(BoundedSessionRunner().run("echo-no-such-session-cli", [], input_text="",
+                                               working_directory=tmp_path))
+
+
+# ------------------------------------------------------------------ seat adapter
+class _Inner:
+    def __init__(self, completion=None, ready: bool = True) -> None:
+        self.completion = completion or ProviderCompletion(text="short answer", input_tokens=31_000,
+                                                           cached_input_tokens=29_000, output_tokens=40,
+                                                           usage_source="claude_session")
+        self.ready, self.requests, self.probes = ready, [], 0
+
+    async def complete(self, request):
+        self.requests.append(request)
+        if isinstance(self.completion, BaseException):
+            raise self.completion
+        return self.completion
+
+    async def probe(self, model):
+        self.probes += 1
+        if isinstance(self.ready, BaseException):
+            raise self.ready
+        return self.ready
+
+
+def test_seat_adapter_asks_for_brevity_and_keeps_harness_tokens_out_of_the_run_ledger() -> None:
+    inner = _Inner()
+    completion = asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "sonnet")))
+    assert inner.requests[0].prompt == "question\n\nKeep the entire response under 512 words."
+    assert completion.text == "short answer" and completion.output_tokens == 40
+    assert completion.input_tokens is None and completion.cached_input_tokens is None
+    assert completion.usage_source == "claude_session"
+
+
+def test_seat_adapter_fails_the_seat_on_overrun_timeout_and_os_errors() -> None:
+    def fail(completion, cap: int = 2048) -> ProviderError:
+        with pytest.raises(ProviderError) as raised:
+            asyncio.run(SessionSeatAdapter("codex", _Inner(completion)).complete(
+                _request("codex_session", "session-default", cap=cap)))
+        return raised.value
+
+    reported = fail(ProviderCompletion(text="x", output_tokens=5000, usage_source="codex_session"))
+    assert "above the reserved 2048" in str(reported) and reported.retryable is False
+    estimated = fail(ProviderCompletion(text="y" * 9000, usage_source="estimated"), cap=1024)  # 9000 bytes / 3
+    assert "measured 3000 output tokens" in str(estimated)
+    for error in (TimeoutError(), OSError("spawn failed")):
+        raised = fail(error)
+        assert type(error).__name__ in str(raised) and not isinstance(raised, TimeoutError)
+    assert fail(ProviderError("codex host session call failed with exit code 1")).retryable is False
+
+
+def test_seat_adapter_caches_probes_so_health_does_not_start_a_cli_each_poll() -> None:
+    inner = _Inner(ready=True)
+    adapter = SessionSeatAdapter("grok", inner)
+
+    async def poll() -> list[bool]:
+        return [await adapter.probe("grok-4.7") for _ in range(5)] + [await adapter.probe("grok-4.6")]
+
+    assert asyncio.run(poll()) == [True] * 6 and inner.probes == 2  # one per model
+    broken = SessionSeatAdapter("grok", _Inner(ready=RuntimeError("login file unreadable")))
+    assert asyncio.run(broken.probe("grok-4.7")) is False
+    expired = SessionSeatAdapter("grok", inner, probe_ttl_seconds=0.0)
+    asyncio.run(expired.probe("grok-4.7"))
+    asyncio.run(expired.probe("grok-4.7"))
+    assert inner.probes == 4
+
+
+def test_gemini_seat_is_ready_only_for_the_personal_oauth_login(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(session_seats.shutil, "which", lambda name: f"/usr/bin/{name}")
+    settings = tmp_path / "settings.json"
+
+    def ready(document) -> bool:
+        if document is None:
+            settings.unlink(missing_ok=True)
+        else:
+            settings.write_text(json.dumps(document), encoding="utf-8")
+        adapter = OAuthOnlyGeminiSessionAdapter(working_directory=tmp_path / "gemini", settings_path=settings)
+        return asyncio.run(adapter.probe("session-default"))
+
+    assert ready({"security": {"auth": {"selectedType": "oauth-personal"}}}) is True
+    assert ready({"selectedAuthType": "oauth-personal"}) is True
+    assert ready({"security": {"auth": {"selectedType": "vertex-ai"}}}) is False
+    assert ready({"security": {"auth": {"selectedType": "gemini-api-key"}}}) is False
+    assert ready({"theme": "dark"}) is False
+    # The wheel's probe answers ready for these; a metered credential never makes this seat ready.
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "metered")
+    assert ready(None) is False and ready({"security": {"auth": {"selectedType": "vertex-ai"}}}) is False
+
+
+# ------------------------------------------------------------------ opt-in off / on
+def test_opt_in_off_is_identical_to_the_layout_before_session_seats(tmp_path: Path, monkeypatch) -> None:
+    runtime = _runtime(tmp_path, monkeypatch)
+    rows = _seat_rows(runtime.registry)
+    assert [row[2] for row in rows[:40]] == GOLDEN_SEAT_LANES
+    assert hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() == GOLDEN_SEAT_DIGEST
+    assert {seat.provider for seat in runtime.registry.seats} == {"fleet_gate"}
+    assert runtime.providers.registered_names == {"fleet_gate"} and runtime.costs.free_providers == set()
+    assert runtime._policy(BUDGET).provider_concurrency == {"fleet_gate": 8}  # noqa: SLF001
+    assert runtime.session_seats is None and "session_seats" not in runtime.metadata
+    for value in ("", "0", "off", "false", "no"):
+        monkeypatch.setenv(session_seats.SESSION_SEATS_ENV, value)
+        off = PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off")
+        assert _seat_rows(off.registry) == rows and off.providers.registered_names == {"fleet_gate"}
+
+
+def test_opt_in_on_mixes_twelve_session_seats_without_gemini(tmp_path: Path, monkeypatch) -> None:
+    runtime = _runtime(tmp_path, monkeypatch, MAXIMALIST_SESSION_SEATS="1")
+    seats = runtime.registry.seats
+    assert [seat.id for seat in seats] == [f"seat_{index:02d}" for index in range(1, 41)]
+    session = [seat for seat in seats if seat.provider != "fleet_gate"]
+    by_provider = {name: [seat for seat in session if seat.provider == name]
+                   for name in ("codex_session", "claude_session", "grok_session")}
+    assert len(session) == 12 and all(len(items) == 4 for items in by_provider.values())
+    assert {seat.model for seat in by_provider["codex_session"]} == {"session-default"}
+    assert {seat.model for seat in by_provider["claude_session"]} == {"sonnet"}
+    assert [seat.model for seat in by_provider["grok_session"]] == ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.7"]
+    assert {(seat.provider, seat.provider_family, seat.independence_group) for seat in session} == {
+        ("codex_session", "openai", "openai"), ("claude_session", "anthropic", "anthropic"),
+        ("grok_session", "xai", "xai")}
+    assert {(seat.cost_class, seat.latency_class, seat.privacy_class, seat.locality) for seat in session} == {
+        ("free", "slow", "external", "remote")}
+    # Spread through the layout, not bunched: seats 2, 5, 8, 12, 15, 18, ...
+    assert [seats.index(seat) for seat in session] == [1, 5, 8, 11, 15, 18, 21, 25, 28, 31, 35, 38]
+    for index, seat in enumerate(seats):
+        role = session_seats.ROLE_FAMILIES[index % len(session_seats.ROLE_FAMILIES)]
+        assert seat.role == role and seat.domains == (role, "general")
+    # The 28 gate seats are the first 28 of today's round-robin, in the same order.
+    assert [seat.model for seat in seats if seat.provider == "fleet_gate"] == GOLDEN_SEAT_LANES[:28]
+    assert {seat.provider for seat in (*runtime.registry.trinity, runtime.registry.planner)} == {"fleet_gate"}
+    assert runtime.providers.registered_names == {"fleet_gate", "codex_session", "claude_session", "grok_session"}
+    assert runtime.costs.free_providers == {"codex_session", "claude_session", "grok_session"}
+    assert runtime.costs.rate_for("codex_session", "session-default") is None  # no invented price
+    assert runtime._policy(BUDGET).provider_concurrency == {  # noqa: SLF001
+        "fleet_gate": 8, "codex_session": 2, "claude_session": 2, "grok_session": 2}
+    described = runtime.metadata["session_seats"]
+    assert described["enabled_clis"] == ["codex", "claude", "grok"] and described["seat_count"] == 12
+    assert described["metering"] == "host_subscription_zero_marginal_cost"
+    assert runtime.metadata["configured_seat_count"] == 40
+    adapter = runtime.providers.adapter_for("grok_session")
+    assert isinstance(adapter, SessionSeatAdapter) and isinstance(adapter.inner, GrokSessionAdapter)
+    assert isinstance(adapter.inner.runner, BoundedSessionRunner)
+    assert adapter.inner.runner.timeout_seconds == 175.0  # inside the 180 s controller timeout
+    assert adapter.inner.working_directory == (tmp_path / "state" / "session-runtime" / "grok").resolve()
+
+
+def test_gemini_is_seated_only_when_named_and_settings_are_validated(tmp_path: Path, monkeypatch) -> None:
+    assert session_seats.requested_session_clis("default") == ("codex", "claude", "grok")
+    assert session_seats.requested_session_clis("grok, codex,grok") == ("grok", "codex")
+    with pytest.raises(ValueError, match="unsupported CLIs"):
+        session_seats.requested_session_clis("codex,copilot")
+    runtime = _runtime(tmp_path, monkeypatch, MAXIMALIST_SESSION_SEATS="gemini,grok",
+                       MAXIMALIST_SESSION_SEATS_PER_CLI="2", MAXIMALIST_SESSION_CONCURRENCY="9",
+                       MAXIMALIST_SESSION_MODELS="grok=grok-4.5;codex=ignored-when-not-seated",
+                       MAXIMALIST_SESSION_TIMEOUT_SECONDS="60")
+    session = [seat for seat in runtime.registry.seats if seat.provider != "fleet_gate"]
+    assert [(seat.provider, seat.model) for seat in session] == [
+        ("gemini_session", "session-default"), ("grok_session", "grok-4.5")] * 2
+    assert isinstance(runtime.providers.adapter_for("gemini_session").inner, OAuthOnlyGeminiSessionAdapter)
+    assert runtime._policy(BUDGET).provider_concurrency["gemini_session"] == 4  # noqa: SLF001 - capped at 4
+    assert runtime.providers.adapter_for("grok_session").inner.runner.timeout_seconds == 60.0
+    monkeypatch.setenv("MAXIMALIST_SESSION_MODELS", "grok=bad model")
+    with pytest.raises(ValueError, match="unsupported characters"):
+        PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off")
+    monkeypatch.setenv("MAXIMALIST_SESSION_MODELS", "")
+    monkeypatch.setenv("MAXIMALIST_SESSION_SEATS", "codex,claude,grok,gemini")
+    monkeypatch.setenv("MAXIMALIST_SESSION_SEATS_PER_CLI", "10")
+    with pytest.raises(ValueError, match="do not fit"):
+        PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off")
+
+
+def test_opt_in_is_refused_outside_fleet_live_and_checks_the_output_budget(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv(session_seats.SESSION_SEATS_ENV, "1")
+    with pytest.raises(ValueError, match="only supported with MAXIMALIST_RUNTIME=fleet_live"):
+        PortableCoreEngine(runtime="deterministic_test", state_dir=tmp_path / "other")
+    with pytest.raises(ValueError, match="needs 53248, above MAXIMALIST_MAX_OUTPUT_TOKENS=41000"):
+        _runtime(tmp_path, monkeypatch, MAXIMALIST_MAX_OUTPUT_TOKENS="41000")  # 28 x 1024 + 12 x 2048
+    assert _runtime(tmp_path, monkeypatch, MAXIMALIST_MAX_OUTPUT_TOKENS="41000",
+                    MAXIMALIST_SESSION_OUTPUT_TOKENS="0").session_seats.output_tokens == 0  # 40 x 1024
+
+
+# ------------------------------------------------------------------ registry: envelope and fallbacks
+def test_session_seats_reserve_the_session_envelope_and_never_fall_back(tmp_path: Path, monkeypatch) -> None:
+    fallback = tmp_path / "fallback.json"
+    fallback.write_text(json.dumps({"profile": "MAXIMALIST_RECONSTRUCTED", "historical_parity": False, "fallbacks": [
+        {"provider": "codex_session", "model": "*", "fallback_provider": "fleet_gate",
+         "fallback_model": "openrouter::google/gemini-3.5-flash"},
+        {"provider": "fleet_gate", "model": "*", "fallback_provider": "fleet_gate",
+         "fallback_model": "sambanova::Meta-Llama-3.3-70B-Instruct"}]}), encoding="utf-8")
+    runtime = _runtime(tmp_path, monkeypatch, MAXIMALIST_SESSION_SEATS="1",
+                       MAXIMALIST_FALLBACK_CONFIG=str(fallback))
+    providers = runtime.providers
+    session_request = _request("codex_session", "session-default", cap=1024)
+    assert [(target.provider, target.model) for target in providers.targets_for(session_request)] == [
+        ("codex_session", "session-default")]
+    assert len(providers.targets_for(_request("fleet_gate", GOLDEN_SEAT_LANES[0]))) == 2  # gate fallbacks intact
+    _, resolved = providers.prepare(session_request)
+    assert resolved.max_output_tokens == 2048 and resolved.provider == "codex_session"
+    _, gate = providers.prepare(_request("fleet_gate", GOLDEN_SEAT_LANES[3], cap=1024))
+    assert gate.max_output_tokens == 1024
+    monkeypatch.setenv(session_seats.SESSION_OUTPUT_ENV, "0")
+    assert providers.prepare(session_request)[1].max_output_tokens == 1024
+    monkeypatch.setenv(session_seats.SESSION_OUTPUT_ENV, "999999")
+    assert providers.prepare(session_request)[1].max_output_tokens == 4096
+
+
+# ------------------------------------------------------------------ the core's real run controller
+def _controller(costs: CostTable, **policy) -> RunController:
+    return RunController(
+        policy=BudgetPolicy(max_calls=40, max_input_tokens=200_000, max_output_tokens=100_000,
+                            max_estimated_cost_usd=5.0, max_output_tokens_per_call=1024, retry_limit=0,
+                            request_timeout_seconds=30.0, **policy),
+        ledger=ExecutionLedger(), costs=costs, persist=lambda: None, cancellation=lambda: (False, None))
+
+
+def _plan(tmp_path: Path, runners: dict[str, FakeRunner]):
+    plan = SessionSeatPlan(clis=("codex", "claude", "grok"), models=dict(session_seats.DEFAULT_SESSION_MODELS),
+                           seats_per_cli=4, concurrency=2, timeout_seconds=30.0, output_tokens=2048,
+                           working_directory=tmp_path / "session-runtime")
+    providers = fleet_lanes.FleetProviderRegistry()
+    costs = CostTable(rates=[], free_providers=set())
+    plan.register(providers, costs)
+    for cli, runner in runners.items():
+        providers.adapter_for(f"{cli}_session").inner.runner = runner
+    return plan, providers, costs
+
+
+async def _attempt(controller: RunController, providers, provider: str, model: str, seat_id: str = "seat_02") -> str:
+    adapter, resolved = providers.prepare(_request(provider, model, cap=1024, seat_id=seat_id))
+    return await controller.execute_attempt(
+        provider=resolved.provider, model=resolved.model, seat_id=resolved.seat_id, phase=resolved.phase,
+        attempt=1, prompt=resolved.prompt, max_output_tokens=resolved.max_output_tokens,
+        operation=lambda: providers.invoke(adapter, resolved))
+
+
+CODEX_OK = "\n".join(json.dumps(event) for event in (
+    {"type": "item.completed", "item": {"type": "agent_message", "text": "codex answer"}},
+    {"type": "turn.completed", "usage": {"input_tokens": 18000, "cached_input_tokens": 9000, "output_tokens": 55}}))
+CLAUDE_OK = json.dumps({"is_error": False, "result": "claude answer",
+                        "usage": {"input_tokens": 12, "cache_read_input_tokens": 30000, "output_tokens": 44}})
+
+
+def test_usage_limit_on_one_cli_opens_only_that_circuit(tmp_path: Path) -> None:
+    limited = FakeRunner(SessionCommandResult(1, "", "ERROR: You've hit your usage limit. Try again in 3 days."))
+    _, providers, costs = _plan(tmp_path, {"codex": limited, "claude": FakeRunner(SessionCommandResult(0, CLAUDE_OK, "")),
+                                           "grok": FakeRunner(SessionCommandResult(0, "grok answer", ""))})
+    controller = _controller(costs)
+
+    async def scenario() -> list[str]:
+        for seat_id in ("seat_02", "seat_12"):
+            with pytest.raises(ProviderError, match="codex host session call failed"):
+                await _attempt(controller, providers, "codex_session", "session-default", seat_id)
+        with pytest.raises(ProviderCircuitOpen, match="codex_session"):
+            await _attempt(controller, providers, "codex_session", "session-default", "seat_22")
+        return [await _attempt(controller, providers, "claude_session", "sonnet", "seat_06"),
+                await _attempt(controller, providers, "grok_session", "grok-4.7", "seat_09")]
+
+    assert asyncio.run(scenario()) == ["claude answer", "grok answer"]
+    ledger = controller.ledger
+    assert len(limited.calls) == 2  # the open circuit never reached the CLI a third time
+    assert [(call.provider, call.seat_id, call.status, call.error_type, call.retryable) for call in ledger.calls] == [
+        ("codex_session", "seat_02", "failed", "ProviderError", False),
+        ("codex_session", "seat_12", "failed", "ProviderError", False),
+        ("claude_session", "seat_06", "completed", None, None),
+        ("grok_session", "seat_09", "completed", None, None)]
+    assert ledger.circuits["codex_session"].opened_at is not None
+    assert ledger.circuits["claude_session"].opened_at is None and ledger.circuits["grok_session"].opened_at is None
+    assert "fleet_gate" not in ledger.circuits and ledger.calls_failed == 2 and ledger.calls_completed == 2
+    assert ledger.uncertain_calls == [] and ledger.budget_exceeded_reason is None
+
+
+def test_session_calls_are_zero_cost_reserved_and_harness_tokens_are_not_counted(tmp_path: Path) -> None:
+    _, providers, costs = _plan(tmp_path, {"codex": FakeRunner(SessionCommandResult(0, CODEX_OK, ""))})
+    controller = _controller(costs)
+    assert asyncio.run(_attempt(controller, providers, "codex_session", "session-default")) == "codex answer"
+    record = controller.ledger.calls[0]
+    assert record.estimated_cost_usd_reserved == 0.0 and record.output_tokens_reserved == 2048
+    assert record.output_tokens_observed == 55 and record.input_tokens_observed is None
+    assert record.usage_source == "codex_session" and controller.ledger.input_tokens_observed == 0
+    # Without the free-provider mark the core blocks the call: pricing stays mandatory for everything else.
+    unpriced = _controller(CostTable(rates=[], free_providers=set()))
+    with pytest.raises(BudgetExceeded, match="pricing is not configured for provider=codex_session"):
+        asyncio.run(_attempt(unpriced, providers, "codex_session", "session-default"))
+
+
+def test_cli_timeout_and_oversized_reply_fail_one_seat_without_blocking_the_run(tmp_path: Path) -> None:
+    timed_out = FakeRunner(ProviderError("claude host session call exceeded 30s and was terminated"))
+    oversized = FakeRunner(SessionCommandResult(0, "z" * 30_000, ""))  # 10,000 estimated tokens > 2048
+    _, providers, costs = _plan(tmp_path, {"claude": timed_out, "grok": oversized,
+                                           "codex": FakeRunner(SessionCommandResult(0, CODEX_OK, ""))})
+    controller = _controller(costs)
+
+    async def scenario() -> str:
+        with pytest.raises(ProviderError, match="terminated"):
+            await _attempt(controller, providers, "claude_session", "sonnet", "seat_06")
+        with pytest.raises(ProviderError, match="above the reserved 2048"):
+            await _attempt(controller, providers, "grok_session", "grok-4.7", "seat_09")
+        return await _attempt(controller, providers, "codex_session", "session-default", "seat_02")
+
+    assert asyncio.run(scenario()) == "codex answer"
+    ledger = controller.ledger
+    assert [(call.provider, call.status) for call in ledger.calls] == [
+        ("claude_session", "failed"), ("grok_session", "failed"), ("codex_session", "completed")]
+    # Neither failure is "uncertain" (which blocks the run) and neither latches the run budget.
+    assert ledger.uncertain_calls == [] and ledger.replay_blocking_calls == []
+    assert ledger.budget_exceeded_reason is None and ledger.output_tokens_observed == 55
+
+
+def test_per_cli_concurrency_cap_is_enforced_by_the_controller(tmp_path: Path) -> None:
+    class Slow(FakeRunner):
+        active = peak = 0
+
+        async def run(self, *args, **kwargs):
+            Slow.active += 1
+            Slow.peak = max(Slow.peak, Slow.active)
+            await asyncio.sleep(0.05)
+            Slow.active -= 1
+            return await super().run(*args, **kwargs)
+
+    plan, providers, costs = _plan(tmp_path, {"grok": Slow(SessionCommandResult(0, "grok answer", ""))})
+    controller = _controller(costs, provider_concurrency=plan.provider_concurrency())
+
+    async def scenario() -> list[str]:
+        return await asyncio.gather(*(
+            _attempt(controller, providers, "grok_session", "grok-4.7", f"seat_{index:02d}") for index in range(6)))
+
+    assert asyncio.run(scenario()) == ["grok answer"] * 6 and Slow.peak == 2
+
+
+# ------------------------------------------------------------------ one whole run through the core engine
+def test_full_run_survives_a_usage_limited_cli_with_no_fallback_event(tmp_path: Path, monkeypatch) -> None:
+    finding = json.dumps({"analysis": "a", "findings": [{
+        "claim": "c", "topic": "t", "stance": "supports", "evidence": ["e"], "source_refs": [],
+        "confidence": 0.7, "novelty": 0.5, "importance": 0.5}]})
+
+    class Gate:
+        probe_verifies_network = False
+
+        async def complete(self, request):
+            if request.phase == "decompose":
+                return json.dumps({"subproblems": ["one", "two"]})
+            if request.seat_id.startswith("trinity"):
+                return json.dumps({"answer": "fused", "confidence": 0.8, "supported_claims": ["c"],
+                                   "weak_claims": [], "unresolved": []})
+            return finding
+
+        async def probe(self, model):
+            return True
+
+    runtime = _runtime(tmp_path, monkeypatch, MAXIMALIST_SESSION_SEATS="1")
+    runtime.providers.register("fleet_gate", Gate())
+    limited = FakeRunner(SessionCommandResult(1, "", "You've hit your usage limit."))
+    runtime.providers.adapter_for("codex_session").inner.runner = limited
+    runtime.providers.adapter_for("claude_session").inner.runner = FakeRunner(SessionCommandResult(
+        0, json.dumps({"is_error": False, "result": finding, "usage": {"output_tokens": 60}}), ""))
+    runtime.providers.adapter_for("grok_session").inner.runner = FakeRunner(SessionCommandResult(0, finding, ""))
+    state = runtime.create_state("objective", {}, BUDGET)
+    result = asyncio.run(runtime.drive_state(state)).model_dump(mode="json")
+    provenance = result["provenance"]
+    assert provenance["fallback_events"] == [] and provenance["seat_count"] == 40
+    assert provenance["execution_ledger"]["budget_exceeded_reason"] is None
+    assert provenance["execution_ledger"]["uncertain_call_ids"] == []
+    ledger = runtime.state_store.load(state.run_id).execution_ledger
+    independent = [(call.provider, call.status) for call in ledger.calls if call.phase == "independent"]
+    # Two Codex attempts are recorded as failed; the breaker then keeps the other two Codex seats off the CLI.
+    assert independent.count(("codex_session", "failed")) == 2 and len(limited.calls) == 2
+    assert independent.count(("claude_session", "completed")) == 4
+    assert independent.count(("grok_session", "completed")) == 4
+    assert independent.count(("fleet_gate", "completed")) == 28
+    assert not any(call.provider == "codex_session" and call.status != "failed" for call in ledger.calls)
+    assert ledger.circuits["codex_session"].opened_at is not None
+    assert all(ledger.circuits[name].opened_at is None for name in ("claude_session", "grok_session", "fleet_gate"))
