@@ -158,15 +158,21 @@ def scrubbed_environment(
     return environment
 
 
-async def _terminate(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is None:
-        try:
-            if os.name == "nt":
+def _kill_group(process: asyncio.subprocess.Process) -> None:
+    """Kill the CLI and everything it started. On POSIX the CLI leads its own session, so its process
+    group outlives it while any descendant is alive; kill the group even when the leader has exited."""
+    try:
+        if os.name == "nt":
+            if process.returncode is None:
                 process.kill()
-            else:
-                os.killpg(process.pid, signal.SIGKILL)  # the CLI runs in its own session (below)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+async def _terminate(process: asyncio.subprocess.Process) -> None:
+    _kill_group(process)
     try:
         # Drain to end-of-file so the pipes are closed with the process, not left to the collector.
         await asyncio.wait_for(process.communicate(), timeout=5.0)
@@ -273,6 +279,7 @@ class BoundedSessionRunner:
         except BaseException:
             await _terminate(process)
             raise
+        _kill_group(process)  # a descendant that outlived the CLI (detached from the pipes) dies with it
         return SessionCommandResult(
             return_code=int(process.returncode or 0),
             stdout=stdout.decode("utf-8", errors="replace"),
@@ -461,8 +468,9 @@ class SessionSeatAdapter:
             completion = await self.inner.complete(replace(request, prompt=prompt))
         except ProviderError:
             raise
-        except (TimeoutError, asyncio.TimeoutError, OSError) as exc:
-            # A bare timeout would reach the run controller as an uncertain call and block the run.
+        except Exception as exc:  # noqa: BLE001 - CancelledError is a BaseException and still propagates
+            # A bare timeout would reach the run controller as an uncertain call and block the run; any
+            # other surprise from a CLI adapter (e.g. malformed output) must fail this seat, not the run.
             raise ProviderError(
                 f"{self.cli} host session call failed: {type(exc).__name__}", retryable=False
             ) from exc

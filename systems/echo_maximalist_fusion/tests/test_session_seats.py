@@ -365,6 +365,24 @@ def test_oom_wrapper_is_linux_only_and_keeps_the_argv_intact(monkeypatch) -> Non
         assert wrapped[4:] == argv  # arguments travel as $@, never through the shell parser
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="process groups are POSIX")
+def test_a_descendant_that_outlives_the_cli_is_killed_with_its_group(tmp_path: Path) -> None:
+    code = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
+    grandchild = int(_python(code, cwd=tmp_path).stdout.strip())
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{grandchild}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            break  # gone
+        if state == "Z":
+            break  # killed, waiting for its (re-)parent to reap it
+        time.sleep(0.05)
+    else:
+        pytest.fail("the grandchild outlived the session CLI")
+
+
 def test_runner_timeout_terminates_the_cli_and_raises_a_provider_error(tmp_path: Path) -> None:
     started = time.monotonic()
     with pytest.raises(ProviderError, match="exceeded 1s and was terminated") as raised:
@@ -426,6 +444,19 @@ def test_seat_adapter_fails_the_seat_on_overrun_timeout_and_os_errors() -> None:
         raised = fail(error)
         assert type(error).__name__ in str(raised) and not isinstance(raised, TimeoutError)
     assert fail(ProviderError("codex host session call failed with exit code 1")).retryable is False
+
+
+def test_seat_adapter_turns_any_adapter_exception_into_one_failed_seat() -> None:
+    class Broken:
+        command = "codex"
+
+        async def complete(self, request):
+            raise ValueError("malformed CLI output")
+
+    adapter = SessionSeatAdapter(cli="codex", inner=Broken())
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(adapter.complete(_request("codex_session", "session-default")))
+    assert caught.value.retryable is False and "ValueError" in str(caught.value)
 
 
 def test_seat_adapter_caches_probes_so_health_does_not_start_a_cli_each_poll() -> None:

@@ -145,6 +145,15 @@ The production worker (:8358) was not restarted or reconfigured. Two `full_40` r
   `--tools todo_write` (an allowlist; `--tools ""` leaves every tool on) plus the real 1.0.96 ids as a
   deny list. On the branch head Grok listed only `todo_write`, replied `CANNOT` and attempted no tool.
   The bwrap sandbox itself was not exercised by these trials.
+- Codex file access, checked as a capability rather than a refusal (Codex CLI 0.149.1, the core
+  adapter's flags: `--sandbox read-only`, `--disable shell_tool`, `--disable unified_exec`, no MCP
+  servers). The tools left are `exec` (code mode), `wait`, `request_user_input`, `apply_patch`,
+  `update_plan` and `web__run`. Code-mode `exec` is a bare JavaScript isolate: `require`, `import`,
+  `Deno` and `fetch` all fail, and its globals are only the language built-ins. The tools it can call
+  are `apply_patch`, the sub-agent tools, `update_plan` and `web__run`, none of which reads files.
+  Asked to read a note in its own working directory and `/etc/hostname`, it could read neither. A
+  Codex seat therefore cannot read files such as `~/.echo_sovereign_key`, even though it runs as
+  `forge`.
 - The Swarm's health check: every field it validates is identical to the production worker; the only
   addition is `session_seats`, which its output schema accepts.
 - `tests/test_session_seats.py` and `tests/test_service_unit.py` passed on Linux (FORGE), including
