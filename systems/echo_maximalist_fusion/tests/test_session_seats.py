@@ -800,3 +800,191 @@ def test_full_run_survives_a_usage_limited_cli_with_no_fallback_event(tmp_path: 
     assert not any(call.provider == "codex_session" and call.status != "failed" for call in ledger.calls)
     assert ledger.circuits["codex_session"].opened_at is not None
     assert all(ledger.circuits[name].opened_at is None for name in ("claude_session", "grok_session", "fleet_gate"))
+
+
+# ------------------------------------------------------------------ subscription-CLI Trinity judges
+# Commander 2026-12-03: "YOU DONT USE OPEN AI CREDITS YOU USE CODEX CLI OAUTH". GPT judges run through the Codex
+# CLI on its ChatGPT login (codex_session::gpt-6-astra), never the metered openai:: API lane.
+CODEX_JUDGE = "codex_session::gpt-6-astra"
+CODEX_VERDICT = "\n".join(json.dumps(event) for event in (
+    {"type": "item.completed", "item": {"type": "agent_message",
+                                        "text": '{"answer": "keep the UPS", "confidence": 0.8, "unresolved": []}'}},
+    {"type": "turn.completed", "usage": {"input_tokens": 16000, "output_tokens": 120}}))
+
+
+def _judge_lane(ref: str = CODEX_JUDGE) -> dict:
+    provider, model = ref.split("::", 1)
+    return {"ref": ref, "provider": provider, "model": model, "family": fleet_lanes.model_family(provider, model),
+            "input_usd_per_million": 0.0, "output_usd_per_million": 0.0,
+            "pricing_source": session_seats.SESSION_METERING, "latency_ms": 13000, "canary_mode": "session_judge",
+            "trinity_only": True, "context_window": None, "judge_verified": True, "judge_error": None}
+
+
+def _judge_roster(tmp_path: Path) -> Path:
+    path = _roster(tmp_path)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["lanes"].append(_judge_lane())
+    document["trinity"] = [document["lanes"][0]["ref"], CODEX_JUDGE, document["lanes"][2]["ref"]]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def test_codex_command_turns_off_web_search_subagents_and_the_new_default_tools(tmp_path: Path) -> None:
+    """Codex 0.149.1 seats exposed web__run; 0.173.0 adds subagents, goals, memories and a sleep tool. Seat prompts
+    carry retrieved evidence, so every Codex call runs without them (config overrides work on both versions)."""
+    runner = FakeRunner(SessionCommandResult(0, CODEX_VERDICT, ""))
+    adapter = session_seats._ADAPTERS["codex"](working_directory=tmp_path / "codex", runner=runner)
+    completion = asyncio.run(adapter.complete(_request("codex_session", "gpt-6-astra", prompt="judge this")))
+    argv = runner.calls[0]["arguments"]
+    pairs = {(argv[index], argv[index + 1]) for index in range(len(argv) - 1)}
+    for setting in ('web_search="disabled"', "agents.enabled=false", "features.multi_agent=false",
+                    "features.goals=false", "features.memories=false", "features.skill_search=false",
+                    "features.sleep_tool=false", "mcp_servers={}"):
+        assert ("-c", setting) in pairs, setting
+    for feature in ("shell_tool", "unified_exec", "apps", "plugins", "remote_plugin", "browser_use"):
+        assert ("--disable", feature) in pairs, feature
+    assert ("--sandbox", "read-only") in pairs and ("--model", "gpt-6-astra") in pairs
+    assert argv[:2] == ["exec", "-"] and "--ephemeral" in argv and "--ignore-user-config" in argv
+    assert runner.calls[0]["input_text"] == "judge this"
+    assert completion.text.startswith('{"answer"') and completion.output_tokens == 120
+    default = FakeRunner(SessionCommandResult(0, CODEX_VERDICT, ""))
+    asyncio.run(session_seats._ADAPTERS["codex"](working_directory=tmp_path / "codex", runner=default)
+                .complete(_request("codex_session", "session-default")))
+    assert "--model" not in default.calls[0]["arguments"]
+
+
+def test_session_trinity_calls_ask_for_the_json_verdict_and_reserve_the_trinity_envelope(tmp_path: Path) -> None:
+    runner = FakeRunner(SessionCommandResult(0, CODEX_VERDICT, ""))
+    _, providers, _ = _plan(tmp_path, {"codex": runner})
+    adapter, judge = providers.prepare(_request("codex_session", "gpt-6-astra", cap=512, seat_id="trinity_b",
+                                                phase="trinity"))
+    assert judge.max_output_tokens == 4096 == fleet_lanes.trinity_reserve("codex_session", "gpt-6-astra")
+    assert providers.prepare(_request("codex_session", "session-default", cap=512))[1].max_output_tokens == 2048
+    asyncio.run(adapter.complete(judge))
+    asyncio.run(adapter.complete(_request("codex_session", "session-default", cap=2048)))
+    trinity_prompt, seat_prompt = (call["input_text"] for call in runner.calls)
+    assert "Return ONLY a JSON object with keys answer" in trinity_prompt
+    assert "under 1024 words" in trinity_prompt
+    assert "Return ONLY a JSON object" not in seat_prompt
+
+
+def test_a_roster_session_judge_is_seated_through_its_cli_and_never_as_a_gate_seat(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MAXIMALIST_FLEET_ROSTER", str(_judge_roster(tmp_path)))
+    monkeypatch.setenv(session_seats.SESSION_SEATS_ENV, "codex,grok")
+    runtime = PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off")
+    judges = {seat.id: seat for seat in runtime.registry.trinity}
+    judge = judges["trinity_b"]
+    assert (judge.provider, judge.model, judge.provider_family, judge.independence_group) == (
+        "codex_session", "gpt-6-astra", "openai", "openai")
+    assert (judge.cost_class, judge.latency_class) == ("free", "slow")
+    assert {judges["trinity_a"].provider, judges["trinity_c"].provider, runtime.registry.planner.provider} == {
+        "fleet_gate"}
+    assert CODEX_JUDGE not in {seat.model for seat in runtime.registry.seats}
+    assert isinstance(runtime.providers.adapter_for("codex_session"), SessionSeatAdapter)
+    assert runtime.metadata["session_seats"]["trinity"] == [CODEX_JUDGE]
+
+
+def test_a_session_judge_whose_cli_is_not_enabled_stops_the_worker_at_start(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MAXIMALIST_FLEET_ROSTER", str(_judge_roster(tmp_path)))
+    with pytest.raises(ValueError, match=r"codex_session::gpt-6-astra.*MAXIMALIST_SESSION_SEATS"):
+        PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off")
+    monkeypatch.setenv(session_seats.SESSION_SEATS_ENV, "grok")
+    with pytest.raises(ValueError, match="codex"):
+        PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off")
+
+
+def test_a_verified_session_pin_takes_the_trinity_and_is_never_the_planner() -> None:
+    lanes = [_judge_lane(),
+             {**_judge_lane("anthropic-api::claude-opus-5-5"), "input_usd_per_million": 5.0,
+              "output_usd_per_million": 25.0, "pricing_source": "provider_list_estimate", "trinity_only": True},
+             {**_judge_lane("xai::grok-4.6"), "input_usd_per_million": 3.0, "output_usd_per_million": 15.0,
+              "pricing_source": "provider_list_estimate", "trinity_only": False},
+             {**_judge_lane("together::Qwen/Qwen2.5-72B-Instruct-Turbo"), "input_usd_per_million": 1.2,
+              "output_usd_per_million": 1.2, "pricing_source": "published_per_token", "trinity_only": False}]
+    pins = ["anthropic::claude-opus-5-5", "anthropic-api::claude-opus-5-5", CODEX_JUDGE, "xai::grok-4.6"]
+    trinity, planner = fleet_lanes.select_trinity_and_planner(lanes, pins)
+    assert trinity == ["anthropic-api::claude-opus-5-5", CODEX_JUDGE, "xai::grok-4.6"]
+    assert planner != CODEX_JUDGE and not session_seats.is_session_provider(planner.split("::", 1)[0])
+    assert fleet_lanes.lane_strength({"model": "gpt-6-astra"}) >= 1000
+    document = {"lanes": lanes, "trinity": trinity}
+    fleet_lanes.record_trinity_state(document, pins)
+    assert document["trinity_degraded"] is False
+    unverified = [{**lanes[0], "judge_verified": False, "judge_error": "usage limit"}, *lanes[1:]]
+    assert CODEX_JUDGE not in fleet_lanes.select_trinity_and_planner(unverified, pins)[0]
+
+
+def test_roster_build_canaries_a_session_pin_through_its_cli_not_the_gate(tmp_path: Path, monkeypatch) -> None:
+    catalog = [{"provider": p, "model_id": m, "health_status": "ok", "is_active": True, "call_kind": "openai_compat"}
+               for p, m in (("anthropic-api", "claude-opus-5-5"), ("xai", "grok-4.6"),
+                            ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+                            ("together", "Qwen/Qwen2.5-72B-Instruct-Turbo"))]
+    gate_calls: list[tuple] = []
+
+    async def fake_invoke(self, capability, params, *, reason, timeout=None):
+        if capability == "echo.llm.list":
+            return {"models": catalog}
+        gate_calls.append((params["provider"], params["model"]))
+        text = ('{"answer": "keep the UPS", "confidence": 0.7}' if params["prompt"] == fleet_lanes.JUDGE_CANARY_PROMPT
+                else "READY\nA pump converts rotation into flow.")
+        return {"ok": True, "provider": params["provider"], "model": params["model"], "finish_reason": "stop",
+                "usage": {"completion_tokens": 200}, "text": text}
+
+    cli_calls: list[tuple] = []
+
+    async def fake_cli_canary(provider, model, prompt, cap, *, working_directory, runner=None):
+        cli_calls.append((provider, model, prompt == fleet_lanes.JUDGE_CANARY_PROMPT, cap, Path(working_directory)))
+        if model == "gpt-9-missing":
+            return None, "codex host session failed: model not supported", 900
+        return '{"answer": "keep the UPS and add a clean-shutdown hook", "confidence": 0.8}', None, 13000
+
+    monkeypatch.setattr(fleet_lanes._Gate, "invoke", fake_invoke)
+    monkeypatch.setattr(fleet_lanes, "_sovereign_key", lambda: "test-key")
+    monkeypatch.setattr(fleet_lanes, "session_judge_canary", fake_cli_canary)
+    monkeypatch.setenv("MAXIMALIST_FLEET_TRINITY_PINS",
+                       f"anthropic-api::claude-opus-5-5,{CODEX_JUDGE},xai::grok-4.6,codex_session::gpt-9-missing")
+    for name in ("MAXIMALIST_FLEET_EXCLUDE_PROVIDERS", "MAXIMALIST_FLEET_TRINITY_OUTPUT_TOKENS",
+                 "MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS", "MAXIMALIST_FLEET_TRINITY_MIN_CONTEXT"):
+        monkeypatch.delenv(name, raising=False)
+    out = tmp_path / "roster.json"
+    document = asyncio.run(fleet_lanes.build_roster(out=out, concurrency=4, per_family=4, include_degraded=3,
+                                                     max_input_usd_per_million=20.0))
+    lanes = {lane["ref"]: lane for lane in document["lanes"]}
+    assert document["trinity"] == ["anthropic-api::claude-opus-5-5", CODEX_JUDGE, "xai::grok-4.6"]
+    assert document["trinity_degraded"] is False
+    judge = lanes[CODEX_JUDGE]
+    assert (judge["provider"], judge["model"], judge["family"], judge["trinity_only"], judge["judge_verified"]) == (
+        "codex_session", "gpt-6-astra", "openai", True, True)
+    assert judge["input_usd_per_million"] == judge["output_usd_per_million"] == 0.0
+    assert judge["pricing_source"] == session_seats.SESSION_METERING and judge["canary_mode"] == "session_judge"
+    assert sorted(cli_calls) == [
+        ("codex_session", "gpt-6-astra", True, 4096, out.parent / "session-judge-canary"),
+        ("codex_session", "gpt-9-missing", True, 4096, out.parent / "session-judge-canary")]
+    assert not any(provider.endswith("_session") for provider, _ in gate_calls)
+    assert "codex_session::gpt-9-missing" not in lanes
+    assert "model not supported" in document["trinity_pin_miss_reasons"]["codex_session::gpt-9-missing"]
+    # The quarantine step re-selects after every build: the session judge must survive it.
+    reselected = fleet_lanes.reselect_roster(out)
+    assert CODEX_JUDGE in {lane["ref"] for lane in reselected["lanes"]} and reselected["trinity"] == document["trinity"]
+    assert fleet_lanes.FleetRoster.load(out).trinity == document["trinity"]
+
+
+def test_session_judge_canary_runs_the_cli_the_worker_uses_and_reports_failures(tmp_path: Path, monkeypatch) -> None:
+    good = FakeRunner(SessionCommandResult(0, CODEX_VERDICT, ""))
+    text, error, _ = asyncio.run(session_seats.session_judge_canary(
+        "codex_session", "gpt-6-astra", "judge prompt", 4096, working_directory=tmp_path / "canary", runner=good))
+    assert error is None and json.loads(text)["answer"] == "keep the UPS"
+    argv = good.calls[0]["arguments"]
+    assert ("--model", "gpt-6-astra") in {(argv[i], argv[i + 1]) for i in range(len(argv) - 1)}
+    assert "Return ONLY a JSON object" in good.calls[0]["input_text"]
+    limited = FakeRunner(SessionCommandResult(1, "", "ERROR: You've hit your usage limit."))
+    text, error, _ = asyncio.run(session_seats.session_judge_canary(
+        "codex_session", "gpt-6-astra", "judge prompt", 4096, working_directory=tmp_path / "canary", runner=limited))
+    assert text is None and "usage limit" in error
+    monkeypatch.setenv("MAXIMALIST_SESSION_CODEX_BIN", str(tmp_path / "codex-0.173.0"))
+    seen = FakeRunner(SessionCommandResult(0, CODEX_VERDICT, ""))
+    asyncio.run(session_seats.session_judge_canary(
+        "codex_session", "gpt-6-astra", "judge prompt", 4096, working_directory=tmp_path / "canary", runner=seen))
+    assert seen.calls[0]["executable"] == str(tmp_path / "codex-0.173.0")
+    with pytest.raises(ValueError, match="not a subscription-CLI"):
+        asyncio.run(session_seats.session_judge_canary("openai", "gpt-6-astra", "p", 4096,
+                                                       working_directory=tmp_path / "canary"))

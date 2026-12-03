@@ -76,6 +76,11 @@ DEFAULT_SESSION_MODELS: dict[str, tuple[str, ...]] = {
     "gemini": ("session-default",),
 }
 SESSION_METERING = "host_subscription_zero_marginal_cost"
+# Appended to every Trinity call, gate lane or session CLI: the core drops a verdict that is not a JSON object.
+TRINITY_JSON_INSTRUCTION = ("\n\nReturn ONLY a JSON object with keys answer (string), confidence (0-1), "
+                            "supported_claims, weak_claims, unresolved (arrays of strings).")
+# A roster judge canary through a CLI: a 25-33K-token Trinity prompt took 29 s on gpt-6-astra (2026-12-03).
+SESSION_JUDGE_CANARY_TIMEOUT_SECONDS = 300.0
 _ON_VALUES = frozenset({"1", "true", "on", "yes", "default"})
 _OFF_VALUES = frozenset({"", "0", "false", "off", "no"})
 _SAFE_MODEL = re.compile(r"^[A-Za-z0-9._:/-]{1,200}$")
@@ -395,6 +400,88 @@ class GrokSessionAdapter(HostSessionAdapter):
         return self._completion(text, {}, "estimated")
 
 
+# Codex tools are switched off by config overrides, not ``--disable`` names: Codex 0.149.1 rejects a feature
+# name it does not know ("Unknown feature flag: sleep_tool") while both 0.149.1 and 0.173.0 accept these keys.
+# Checked on FORGE 2026-12-03 with a secret-file canary: 0.149.1 seats exposed ``web__run``; 0.173.0 (needed for
+# gpt-6-astra on the ChatGPT login) adds subagents (collaboration.*), goals, memories, skill search and a sleep
+# tool by default. With these overrides neither version offers web search, subagents or a shell, and neither read
+# the file. Seat and Trinity prompts carry retrieved evidence, so none of those tools may run.
+CODEX_LOCKDOWN_CONFIG = (
+    'web_search="disabled"',
+    "agents.enabled=false",
+    "features.multi_agent=false",
+    "features.goals=false",
+    "features.memories=false",
+    "features.skill_search=false",
+    "features.sleep_tool=false",
+)
+CODEX_DISABLED_FEATURES = (
+    "apps", "browser_use", "computer_use", "hooks", "image_generation", "in_app_browser", "plugins",
+    "remote_plugin", "shell_tool", "skill_mcp_dependency_install", "tool_suggest", "unified_exec", "view_image",
+)
+_SECRET_SHAPES = re.compile(r"(?i)(bearer\s+)\S+|\b(sk-|eyJ)[A-Za-z0-9._-]{8,}")
+
+
+def _stderr_reason(stderr: str) -> str:
+    """The CLI's last own stderr line (MCP transport noise skipped), bounded and with token shapes removed."""
+    lines = [line.strip() for line in stderr.splitlines()
+             if line.strip() and "rmcp::" not in line and "www_authenticate" not in line]
+    if not lines:
+        return ""
+    return _SECRET_SHAPES.sub(lambda match: f"{match.group(1) or ''}<redacted>", lines[-1])[:160]
+
+
+@dataclass(slots=True)
+class LockedDownCodexSessionAdapter(CodexSessionAdapter):
+    """The core's Codex seat with web search, subagents and the newer default tools switched off.
+
+    The invocation and the JSON event parsing match ``CodexSessionAdapter.complete`` in core 0.5.3; only the
+    ``CODEX_LOCKDOWN_CONFIG`` overrides are added, and a failure names the CLI's own reason (e.g. a usage limit)."""
+
+    async def complete(self, request: ProviderRequest) -> ProviderCompletion:
+        arguments = [
+            "exec", "-", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config",
+            "--ignore-rules", "--color", "never", "--cd", str(self.working_directory), "--json",
+            "-c", "mcp_servers={}",
+        ]
+        for setting in CODEX_LOCKDOWN_CONFIG:
+            arguments.extend(("-c", setting))
+        for feature in CODEX_DISABLED_FEATURES:
+            arguments.extend(("--disable", feature))
+        model = self._model_argument(request.model)
+        if model is not None:
+            arguments.extend(("--model", model))
+        result = await self.runner.run(
+            self.command,
+            arguments,
+            input_text=request.prompt,
+            working_directory=self.working_directory,
+        )
+        if result.return_code != 0:
+            failure = self._failure(result)
+            reason = _stderr_reason(result.stderr)
+            raise ProviderError(f"{failure}: {reason}" if reason else str(failure), retryable=failure.retryable)
+        messages: list[str] = []
+        usage: dict[str, int] = {}
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            item = event.get("item")
+            if (event.get("type") == "item.completed" and isinstance(item, dict)
+                    and item.get("type") == "agent_message" and isinstance(item.get("text"), str)):
+                messages.append(item["text"])
+            if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+                usage = {key: int(value) for key, value in event["usage"].items() if isinstance(value, (int, float))}
+        if not messages:
+            raise ProviderError("Codex host session returned no final agent message")
+        self.last_usage = usage
+        return self._completion(messages[-1], usage, "codex_session")
+
+
 @dataclass(slots=True)
 class OAuthOnlyGeminiSessionAdapter(GeminiSessionAdapter):
     """Gemini seat that is ready only on positive evidence of the personal OAuth login.
@@ -440,7 +527,7 @@ class OAuthOnlyGeminiSessionAdapter(GeminiSessionAdapter):
 
 
 _ADAPTERS: dict[str, type[HostSessionAdapter]] = {
-    "codex": CodexSessionAdapter,
+    "codex": LockedDownCodexSessionAdapter,
     "claude": ClaudeSessionAdapter,
     "grok": GrokSessionAdapter,
     "gemini": OAuthOnlyGeminiSessionAdapter,
@@ -463,7 +550,8 @@ class SessionSeatAdapter:
 
     async def complete(self, request: ProviderRequest) -> ProviderCompletion:
         cap = int(request.max_output_tokens)
-        prompt = f"{request.prompt}\n\nKeep the entire response under {max(120, cap // 4)} words."
+        prompt = request.prompt + (TRINITY_JSON_INSTRUCTION if request.phase == "trinity" else "")
+        prompt = f"{prompt}\n\nKeep the entire response under {max(120, cap // 4)} words."
         try:
             completion = await self.inner.complete(replace(request, prompt=prompt))
         except ProviderError:
@@ -520,6 +608,30 @@ def _bounded_int(value: Any, fallback: int, floor: int, ceiling: int) -> int:
     except (TypeError, ValueError):
         parsed = fallback
     return min(max(floor, parsed), ceiling)
+
+
+async def session_judge_canary(provider: str, model: str, prompt: str, cap: int, *, working_directory: str | Path,
+                               runner: Any = None) -> tuple[str | None, str | None, int]:
+    """One Trinity-phase call through the same CLI, binary, login and lockdown the worker's judge seat uses.
+
+    Returns ``(text, error, latency_ms)``; ``error`` is set and ``text`` is None when the CLI call fails."""
+    if not is_session_provider(provider):
+        raise ValueError(f"{provider!r} is not a subscription-CLI provider (expected <cli>{SESSION_SUFFIX})")
+    cli = provider.strip().lower()[: -len(SESSION_SUFFIX)]
+    commands, homes = _session_locations((cli,))
+    plan = SessionSeatPlan(clis=(cli,), models={cli: (model,)}, seats_per_cli=1, concurrency=1,
+                           timeout_seconds=SESSION_JUDGE_CANARY_TIMEOUT_SECONDS, output_tokens=cap,
+                           working_directory=Path(working_directory), runner=runner, commands=commands, homes=homes)
+    providers = ProviderRegistry()
+    plan.register(providers, CostTable(rates=[], free_providers=set()))
+    request = ProviderRequest(provider=session_provider_name(cli), seat_id="roster_judge_canary", model=model,
+                              role="judge", prompt=prompt, context={}, phase="trinity", max_output_tokens=int(cap))
+    started = time.monotonic()
+    try:
+        completion = await providers.adapter_for(request.provider).complete(request)
+    except ProviderError as exc:
+        return None, str(exc)[:240], int((time.monotonic() - started) * 1000)
+    return completion.text, None, int((time.monotonic() - started) * 1000)
 
 
 def requested_session_clis(raw: str | None = None) -> tuple[str, ...]:
@@ -589,6 +701,8 @@ class SessionSeatPlan:
     runner: Any = None
     commands: dict[str, str] = field(default_factory=dict)
     homes: dict[str, str] = field(default_factory=dict)
+    # Roster Trinity judges answered by these CLIs (``<cli>_session::<model>``); set by the engine.
+    judges: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, *, state_dir: str | Path, request_timeout_seconds: float) -> "SessionSeatPlan | None":
@@ -720,7 +834,8 @@ class SessionSeatPlan:
             "timeout_seconds": self.timeout_seconds,
             "reserved_output_tokens": self.output_tokens,
             "metering": SESSION_METERING,
-            "trinity_and_planner": "fleet_gate",
+            "trinity": list(self.judges),
+            "planner": "fleet_gate",
             "commands": {cli: self.commands.get(cli, _default_command(cli)) for cli in self.clis},
             "login_directories": {cli: self.homes[cli] for cli in self.clis if cli in self.homes},
             "child_environment": "allowlist",
