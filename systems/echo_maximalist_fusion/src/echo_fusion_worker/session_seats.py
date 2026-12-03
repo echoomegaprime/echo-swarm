@@ -33,6 +33,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field, fields, replace
@@ -181,6 +182,9 @@ class BoundedSessionRunner:
     max_output_bytes: int = 4 * 1024 * 1024
     allowed_environment: frozenset[str] = frozenset()
     environment_overrides: dict[str, str] = field(default_factory=dict)
+    # Linux: raise the CLI's OOM score so that, if the worker's memory limit is hit, the kernel picks a
+    # CLI (one failed seat) before the worker process itself (the whole run). Raising needs no privilege.
+    oom_score_adj: int | None = 500
 
     def __post_init__(self) -> None:
         if self.timeout_seconds <= 0 or self.max_output_bytes <= 0:
@@ -255,6 +259,7 @@ class BoundedSessionRunner:
             raise ProviderError(
                 f"host session command could not start: {executable} ({type(exc).__name__})"
             ) from exc
+        _raise_oom_score(process.pid, self.oom_score_adj)
         try:
             stdout, stderr = await asyncio.wait_for(
                 self._exchange(process, input_text.encode("utf-8")),
@@ -274,6 +279,16 @@ class BoundedSessionRunner:
             stdout=stdout.decode("utf-8", errors="replace"),
             stderr=stderr.decode("utf-8", errors="replace"),
         )
+
+
+def _raise_oom_score(pid: int, value: int | None) -> None:
+    """Best effort: make a CLI child the OOM killer's first choice inside the worker's cgroup."""
+    if value is None or not sys.platform.startswith("linux"):
+        return
+    try:
+        Path(f"/proc/{pid}/oom_score_adj").write_text(str(max(-1000, min(1000, int(value)))), encoding="ascii")
+    except OSError:
+        pass  # the process already exited, or /proc is unavailable; the seat still runs
 
 
 # Built-in Grok tool ids (Grok 1.0.96 headless guide). A name another build does not know is ignored

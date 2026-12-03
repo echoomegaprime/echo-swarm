@@ -335,6 +335,20 @@ def test_cli_executables_and_login_directories_come_from_absolute_paths(tmp_path
         SessionSeatPlan.from_env(state_dir=tmp_path, request_timeout_seconds=180)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="oom_score_adj is Linux-only")
+def test_runner_makes_the_cli_the_oom_killers_first_choice(tmp_path: Path) -> None:
+    result = _python("print(open('/proc/self/oom_score_adj').read().strip())", cwd=tmp_path)
+    assert result.stdout.strip() == "500"
+
+
+def test_oom_score_helper_is_a_no_op_off_linux_and_for_a_gone_process(monkeypatch) -> None:
+    monkeypatch.setattr(session_seats.sys, "platform", "win32")
+    session_seats._raise_oom_score(1, 500)  # noqa: SLF001 - must not raise
+    monkeypatch.setattr(session_seats.sys, "platform", "linux")
+    session_seats._raise_oom_score(2 ** 31 - 1, 500)  # noqa: SLF001 - no such pid: ignored
+    session_seats._raise_oom_score(1, None)  # noqa: SLF001 - disabled
+
+
 def test_runner_timeout_terminates_the_cli_and_raises_a_provider_error(tmp_path: Path) -> None:
     started = time.monotonic()
     with pytest.raises(ProviderError, match="exceeded 1s and was terminated") as raised:
