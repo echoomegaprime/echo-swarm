@@ -501,6 +501,7 @@ def test_opus_trinity_calls_reserve_4096_while_its_seat_calls_keep_the_seat_cap(
     monkeypatch.delenv("MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS", raising=False)
     assert trinity_lane_floor("anthropic-api", "claude-opus-5-5") == 4096
     assert trinity_lane_floor("xai", "grok-4.6") == 0
+    assert trinity_lane_floor("fireworks", "accounts/fireworks/models/nemotron-3-ultra-nvfp4") == 4096
     registry = FleetProviderRegistry()
     registry.register(FLEET_PROVIDER, _Adapter())
 
@@ -513,6 +514,8 @@ def test_opus_trinity_calls_reserve_4096_while_its_seat_calls_keep_the_seat_cap(
     assert reserved(OPUS_API, "trinity") == 4096
     assert reserved(OPUS_API, "independent") == 512
     assert reserved("xai::grok-4.6", "trinity") == 2048
+    assert reserved(NEMOTRON, "trinity") == 4096
+    assert reserved(NEMOTRON, "independent") == 2048  # its seat floor (reasoning lane) is unchanged
 
 
 def test_judge_canary_requires_a_complete_json_verdict_inside_the_reserve() -> None:
@@ -593,6 +596,7 @@ def test_roster_verifies_pinned_judges_with_a_judge_canary_and_flags_a_degraded_
     judge_caps = {(provider, model): cap for provider, model, judge, cap in calls if judge}
     assert judge_caps[("anthropic-api", "claude-opus-5-5")] == 4096
     assert judge_caps[("xai", "grok-4.6")] == 2048
+    assert judge_caps[("fireworks", NEMOTRON.split("::", 1)[1])] == 4096
     assert not any(judge for provider, _, judge, _ in calls if provider == "together")
     assert not any(provider == "anthropic-api" and not judge for provider, _, judge, _ in calls)
     saved = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))

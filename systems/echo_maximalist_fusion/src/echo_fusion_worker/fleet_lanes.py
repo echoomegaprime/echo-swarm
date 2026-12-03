@@ -107,8 +107,11 @@ def trinity_output_floor(raw: str | None = None) -> int:
 # lanes keep the seat cap. 2026-12-03 judge probe: anthropic-api/claude-opus-5-5 hit finish=length at 2048 on a
 # 37K-token Trinity prompt and stopped on its own at 1637 with an 8192 cap. Widening every judge to 4096 would
 # reserve ~97K of the run's 100K output budget, so only the lanes that need it widen.
+# Staging journey run_d4a42034 (2026-12-03): fireworks nemotron-3-ultra wrote 1231, 2048 and 2048 Trinity tokens.
+# The core drops a cut-off verdict as invalid JSON, so passes 2 and 3 fused only two judges. Opus wrote 2035-2099.
 _TRINITY_FLOOR_RULES: tuple[tuple[str, str, int], ...] = (
     (r"^anthropic-api$", r"opus", 4096),
+    (r"^fireworks$", r"nemotron-3-ultra", 4096),
 )
 
 
