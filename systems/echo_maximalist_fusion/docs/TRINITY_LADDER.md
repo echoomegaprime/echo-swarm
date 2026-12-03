@@ -18,7 +18,7 @@ quality:
 |---|---|---|
 | `xai::grok-4.6` | It explained the pump without writing the READY line the seat canary checks for. It judges well at Trinity size. | Pins now take a judge canary (below). |
 | `anthropic::claude-opus-5-5` | The FORGE Claude CLI pool fails with an OAuth org block (403). | Pin `anthropic-api::claude-opus-5-5`. The gate now drops `temperature` for it through `limits_json.omit_params` (build-tracker PR #76). |
-| `openai::gpt-6-astra` | Its catalog `auth_ref` `gate:openai::OPENAI_API_KEY` never resolved (401). After the fix: no API credits (429). | Catalog fixed. Credits are a billing decision. |
+| `openai::gpt-6-astra` | Its catalog `auth_ref` `gate:openai::OPENAI_API_KEY` never resolved (401). After the fix: no API credits (429). | The Commander's rule: GPT runs on the Codex CLI's ChatGPT login, not metered API credits. The pin is now `codex_session::gpt-6-astra` (see Subscription-CLI judges). |
 
 ## Judge canary
 
@@ -50,6 +50,34 @@ What a pin's results mean:
   output budget.
 - Seat calls on these lanes keep the seat cap.
 
+## Subscription-CLI judges
+
+A pin of the form `<cli>_session::<model>` (`codex`, `claude`, `grok` or `gemini`) is answered by that CLI's
+own subscription login on the worker host, the same path the session seats use. Today the only one is
+`codex_session::gpt-6-astra`: GPT-6 Astra on the Codex CLI's ChatGPT login.
+
+- **Roster:**
+  - The judge canary runs through the CLI (`session_judge_canary`), never the gate, in `<roster dir>/session-judge-canary`.
+  - A passing pin is recorded as a zero-price, `trinity_only` lane with `canary_mode` set to `session_judge`.
+  - A failure (usage limit, model not served, invalid verdict) is recorded as the pin's miss reason.
+  - A session lane is never the planner and never a fleet seat.
+- **Worker:**
+  - The judge seat runs on the CLI's own provider (`codex_session`) and reserves 4096 Trinity output tokens.
+  - A reply over the reserve fails the judge; it is never truncated.
+  - It gets the same JSON-only instruction as gate judges.
+  - The worker refuses to start when the roster names a session judge whose CLI is missing from `MAXIMALIST_SESSION_SEATS`.
+- **Binary:**
+  - `gpt-6-astra` needs Codex 0.173.0 or later. 0.149.1 answers "requires a newer version of Codex".
+  - `MAXIMALIST_SESSION_CODEX_BIN` points the worker and the roster unit at `/home/forge/.local/opt/codex-cli/0.173.0/node_modules/.bin/codex`.
+- **Lockdown:**
+  - Every Codex call adds `CODEX_LOCKDOWN_CONFIG`: web search off, subagents off, goals, memories, skill search and the sleep tool off.
+  - These are config overrides because 0.149.1 rejects unknown `--disable` names.
+  - Checked with a secret-file canary on both versions: no web search, no subagents, no shell, and the file was not read.
+- **No silent fallback:**
+  - A failed Codex judge call is a failed call.
+  - ChatGPT usage limits are shared with every Codex session on the host.
+- **Grok:** the same pin syntax would move Grok to its CLI (`grok_session::grok-4.6`) as a config change only.
+
 ## Never silent
 
 Both `build` and `reselect` record:
@@ -62,13 +90,15 @@ When degraded, the run logs `WARNING Trinity degraded: ...` to the roster unit's
 ## Ladder in production (2026-12-03)
 
 ```
-anthropic::claude-opus-5-5,anthropic-api::claude-opus-5-5,openai::gpt-6-astra,xai::grok-4.6,
+anthropic::claude-opus-5-5,anthropic-api::claude-opus-5-5,codex_session::gpt-6-astra,xai::grok-4.6,
 fireworks::accounts/fireworks/models/nemotron-3-ultra-nvfp4
 ```
 
 - The Max-pool CLI lane comes first because it costs $0 when it works. The API lane is the same
   family and backs it up.
-- Until OpenAI credits return, nemotron holds the third seat and the roster reports degraded.
+- `openai::gpt-6-astra` is removed from the ladder so it can never bill the API.
+- With Codex verified, the Trinity is Opus 5.5, GPT-6 Astra and Grok 4.6, and the roster is not
+  degraded. Nemotron is the fallback when one of the three fails its judge canary.
 
 ## Verify
 
