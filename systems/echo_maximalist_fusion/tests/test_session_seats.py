@@ -47,8 +47,9 @@ LANES = [
     ("sambanova", "Meta-Llama-3.3-70B-Instruct", 0.6, 1.2),
     ("ollama-local-forge", "echo.qwen.local.openai_chat", 0.0, 0.0),
 ]
-# The 40-seat layout of this roster before session seats existed (computed on the base commit
-# 9198377): the lane of every seat, and a digest over every field of every seat, Trinity and planner.
+# The 40-seat layout of this roster before session seats existed, computed from a clean export of the
+# base commit 9198377: the lane of every seat, and a digest over every field of every seat, Trinity
+# and planner.
 GOLDEN_SEAT_DIGEST = "cacb9b80b63948c01ebc1c57171575be8fab5d2a8a4601da5f2a724081af7156"
 GOLDEN_SEAT_LANES = [
     "openrouter::anthropic/claude-opus-4-8",
@@ -212,6 +213,14 @@ def test_grok_empty_reply_runner_error_and_unsafe_model_are_seat_failures(tmp_pa
     assert unsafe.calls == []
 
 
+def test_grok_reply_without_the_sandbox_profile_is_refused(tmp_path: Path) -> None:
+    unsandboxed = SessionCommandResult(0, "an answer", "warning: sandbox could not be applied: this build has "
+                                       "no sandbox enforcement for this platform. The 'strict' profile is not in effect.")
+    with pytest.raises(ProviderError, match="without its sandbox profile"):
+        asyncio.run(GrokSessionAdapter(working_directory=tmp_path, runner=FakeRunner(unsandboxed)).complete(
+            _request("grok_session", "grok-4.6")))
+
+
 def test_grok_probe_needs_a_login_and_the_listed_model(tmp_path: Path) -> None:
     def probe(result, model="grok-4.6") -> bool:
         return asyncio.run(GrokSessionAdapter(working_directory=tmp_path, runner=FakeRunner(result)).probe(model))
@@ -221,6 +230,8 @@ def test_grok_probe_needs_a_login_and_the_listed_model(tmp_path: Path) -> None:
     assert probe(listed, "grok-4.7") is True  # the "* grok-4.7 (default)" row
     assert probe(listed, "grok-9") is False and probe(listed, "grok-4") is False
     assert probe(SessionCommandResult(0, "You are not logged in.\n", "")) is False
+    assert probe(SessionCommandResult(0, GROK_MODELS.replace("You are logged in with grok.com.",
+                                                             "You are not authenticated."), "")) is False
     assert probe(SessionCommandResult(1, GROK_MODELS, "")) is False
     assert probe(ProviderError("host session command is unavailable: grok")) is False
     assert probe(TimeoutError()) is False
@@ -383,7 +394,7 @@ def test_opt_in_on_mixes_twelve_session_seats_without_gemini(tmp_path: Path, mon
     assert len(session) == 12 and all(len(items) == 4 for items in by_provider.values())
     assert {seat.model for seat in by_provider["codex_session"]} == {"session-default"}
     assert {seat.model for seat in by_provider["claude_session"]} == {"sonnet"}
-    assert [seat.model for seat in by_provider["grok_session"]] == ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.7"]
+    assert [seat.model for seat in by_provider["grok_session"]] == ["grok-4.6", "grok-4.5", "grok-4.6", "grok-4.5"]
     assert {(seat.provider, seat.provider_family, seat.independence_group) for seat in session} == {
         ("codex_session", "openai", "openai"), ("claude_session", "anthropic", "anthropic"),
         ("grok_session", "xai", "xai")}
@@ -573,6 +584,26 @@ def test_cli_timeout_and_oversized_reply_fail_one_seat_without_blocking_the_run(
     # Neither failure is "uncertain" (which blocks the run) and neither latches the run budget.
     assert ledger.uncertain_calls == [] and ledger.replay_blocking_calls == []
     assert ledger.budget_exceeded_reason is None and ledger.output_tokens_observed == 55
+
+
+def test_gemini_on_vertex_is_refused_at_call_time_before_the_cli_starts(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"security": {"auth": {"selectedType": "vertex-ai"}}}), encoding="utf-8")
+    plan = SessionSeatPlan(clis=("gemini",), models={"gemini": ("session-default",)}, seats_per_cli=2,
+                           concurrency=2, timeout_seconds=30.0, output_tokens=2048,
+                           working_directory=tmp_path / "session-runtime")
+    providers, costs = fleet_lanes.FleetProviderRegistry(), CostTable(rates=[], free_providers=set())
+    plan.register(providers, costs)
+    inner = providers.adapter_for("gemini_session").inner
+    inner.runner = runner = FakeRunner(SessionCommandResult(0, json.dumps({"response": "gemini answer"}), ""))
+    inner.settings_path = settings
+    controller = _controller(costs)
+    with pytest.raises(ProviderError, match="not on the personal OAuth login"):
+        asyncio.run(_attempt(controller, providers, "gemini_session", "session-default"))
+    assert runner.calls == [] and [call.status for call in controller.ledger.calls] == ["failed"]
+    settings.write_text(json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}}), encoding="utf-8")
+    assert asyncio.run(_attempt(controller, providers, "gemini_session", "session-default")) == "gemini answer"
+    assert len(runner.calls) == 1
 
 
 def test_per_cli_concurrency_cap_is_enforced_by_the_controller(tmp_path: Path) -> None:

@@ -66,7 +66,7 @@ SESSION_FAMILIES = {"codex": "openai", "claude": "anthropic", "grok": "xai", "ge
 DEFAULT_SESSION_MODELS: dict[str, tuple[str, ...]] = {
     "codex": ("session-default",),
     "claude": ("sonnet",),
-    "grok": ("grok-4.7", "grok-4.6", "grok-4.5"),
+    "grok": ("grok-4.6", "grok-4.5"),  # the models Grok 1.0.77 lists on the worker host
     "gemini": ("session-default",),
 }
 SESSION_METERING = "host_subscription_zero_marginal_cost"
@@ -297,6 +297,9 @@ class GrokSessionAdapter(HostSessionAdapter):
                 pass
         if result.return_code != 0:
             raise self._failure(result)
+        if "sandbox could not be applied" in result.stderr.lower():
+            # Seat prompts carry retrieved evidence; an answer produced without the sandbox is not used.
+            raise ProviderError("Grok host session ran without its sandbox profile; the seat is refused")
         text = result.stdout.strip()
         if not text:
             raise ProviderError("Grok host session returned no result text")
@@ -315,8 +318,19 @@ class OAuthOnlyGeminiSessionAdapter(GeminiSessionAdapter):
     settings_path: Path | None = None
 
     async def probe(self, model: str) -> bool:
-        if shutil.which(self.command) is None:
-            return False
+        return shutil.which(self.command) is not None and self._personal_oauth_selected()
+
+    async def complete(self, request: ProviderRequest) -> ProviderCompletion:
+        # full_40 runs do not consult probes, so the billing guard is enforced on every call.
+        if not self._personal_oauth_selected():
+            raise ProviderError(
+                "Gemini host session is not on the personal OAuth login (Vertex AI and API keys are "
+                "metered); the seat is refused",
+                retryable=False,
+            )
+        return await GeminiSessionAdapter.complete(self, request)
+
+    def _personal_oauth_selected(self) -> bool:
         settings = self.settings_path or Path.home() / ".gemini" / "settings.json"
         try:
             payload = json.loads(settings.read_text(encoding="utf-8"))
