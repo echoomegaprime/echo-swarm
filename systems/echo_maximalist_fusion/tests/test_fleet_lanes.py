@@ -327,6 +327,36 @@ def test_gpt6_lanes_get_a_wider_reserved_output_envelope() -> None:
     assert seat.max_output_tokens == 512
 
 
+def test_reasoning_seat_lanes_get_the_wider_envelope_in_every_phase() -> None:
+    """2026-12-03: at the 512-token seat cap these lanes spent the whole cap reasoning and returned no
+    text (arcanum_sdk.llm_calls: completion_tokens == 512 on every empty call). With 2048 they answer
+    with < 700 completion tokens. Two such failures in a row also open the shared fleet_gate circuit."""
+    from maximalist_reconstructed.providers import ProviderRequest
+    from echo_fusion_worker.fleet_lanes import FLEET_PROVIDER, FleetProviderRegistry, lane_output_floor
+
+    class _Adapter:
+        name = FLEET_PROVIDER
+
+    for provider, model in (("deepseek", "deepseek-v4-pro"), ("deepseek", "deepseek-reasoner"),
+                            ("fireworks", "accounts/fireworks/models/minimax-m3"),
+                            ("together", "MiniMaxAI/MiniMax-M3"),
+                            ("fireworks", "accounts/fireworks/models/nemotron-3-ultra-nvfp4"),
+                            ("fireworks", "accounts/fireworks/models/qwen3p8-max"),
+                            ("fireworks", "accounts/fireworks/models/gpt-oss-120b")):
+        assert lane_output_floor(provider, model) == 2048, (provider, model)
+    for provider, model in (("deepseek", "deepseek-chat"), ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+                            ("fireworks", "accounts/fireworks/models/llama-v3p3-70b-instruct"),
+                            ("xai", "grok-4.20-0309-non-reasoning"), ("google", "gemini-2.5-flash")):
+        assert lane_output_floor(provider, model) == 0, (provider, model)
+    registry = FleetProviderRegistry()
+    registry.register(FLEET_PROVIDER, _Adapter())
+    base = dict(provider=FLEET_PROVIDER, seat_id="seat_07", role="critic", prompt="p", context={},
+                phase="independent", max_output_tokens=512)
+    _, reasoning = registry.prepare(ProviderRequest(model="deepseek::deepseek-v4-pro", **base))
+    _, plain = registry.prepare(ProviderRequest(model="cloudflare::@cf/meta/llama-3.3-70b-instruct-fp8-fast", **base))
+    assert reasoning.max_output_tokens == 2048 and plain.max_output_tokens == 512
+
+
 def test_claude_cli_pool_lanes_are_trinity_only_judge_and_subscription_priced() -> None:
     from echo_fusion_worker.fleet_lanes import (POOL_PURPOSE, is_pool_lane, lane_output_floor, lane_pricing,
                                                 select_trinity_and_planner)
