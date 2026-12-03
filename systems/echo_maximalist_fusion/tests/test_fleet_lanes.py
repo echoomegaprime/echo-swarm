@@ -402,3 +402,49 @@ def test_vertex_generate_lanes_are_seat_candidates() -> None:
     assert not is_seatable_lane(dict(argon, model_id="gemini-3-pro-image"))
     assert not is_seatable_lane({"provider": "openrouter", "model_id": "openrouter/free",
                                  "call_kind": "openai_compat", "is_active": True})
+
+
+_WINDOW_LANES = [
+    {"ref": "x::grok-4.6", "model": "grok-4.6", "family": "xai",
+     "input_usd_per_million": 3, "output_usd_per_million": 15, "pricing_source": "provider_list_estimate"},
+    {"ref": "c::llama70", "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "family": "meta", "context_window": 32768,
+     "input_usd_per_million": 3, "output_usd_per_million": 3, "pricing_source": "provider_list_estimate"},
+    {"ref": "c::coder32", "model": "@cf/qwen/qwen2.5-coder-32b-instruct", "family": "qwen", "context_window": 32768,
+     "input_usd_per_million": 3, "output_usd_per_million": 3, "pricing_source": "provider_list_estimate"},
+    {"ref": "g::flash", "model": "gemini-2.5-flash", "family": "google", "context_window": 1048576,
+     "input_usd_per_million": 0.3, "output_usd_per_million": 2.5, "pricing_source": "provider_list_estimate"},
+    {"ref": "f::nemotron", "model": "accounts/fireworks/models/nemotron-3-ultra-nvfp4", "family": "nvidia",
+     "input_usd_per_million": 1, "output_usd_per_million": 8, "pricing_source": "provider_list_estimate"},
+]
+
+
+def test_trinity_skips_lanes_whose_window_cannot_hold_a_trinity_prompt(monkeypatch) -> None:
+    # run_9a46c6d0: trinity_b on llama-3.3-70b-fp8-fast (24K real window) got HTTP 413 on passes 2-3
+    # with a ~23.2K-token prompt + 2048 reserved output. Known windows under 64K never judge.
+    monkeypatch.delenv(fleet_lanes.TRINITY_MIN_CONTEXT_ENV, raising=False)
+    trinity, _ = fleet_lanes.select_trinity_and_planner([dict(lane) for lane in _WINDOW_LANES], ["x::grok-4.6"])
+    assert trinity[0] == "x::grok-4.6"
+    assert "c::llama70" not in trinity and "c::coder32" not in trinity
+    assert set(trinity) == {"x::grok-4.6", "g::flash", "f::nemotron"}
+
+
+def test_trinity_window_floor_follows_the_env(monkeypatch) -> None:
+    monkeypatch.setenv(fleet_lanes.TRINITY_MIN_CONTEXT_ENV, "16000")
+    assert fleet_lanes.trinity_min_context() == 16000
+    trinity, _ = fleet_lanes.select_trinity_and_planner([dict(lane) for lane in _WINDOW_LANES], ["x::grok-4.6"])
+    assert "c::llama70" in trinity
+    monkeypatch.setenv(fleet_lanes.TRINITY_MIN_CONTEXT_ENV, "junk")
+    assert fleet_lanes.trinity_min_context() == 65536
+
+
+def test_roster_lane_record_keeps_the_catalog_context_window() -> None:
+    item = {"ref": "c::llama70", "provider": "cloudflare", "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+            "family": "meta", "input_usd_per_million": 3, "output_usd_per_million": 3,
+            "pricing_source": "provider_list_estimate", "latency_ms": 900, "canary_mode": "long_form",
+            "trinity_only": False, "context_window": 32768, "ok": True, "error": None}
+    record = fleet_lanes.roster_lane_record(item)
+    assert record["context_window"] == 32768
+    assert "ok" not in record and "error" not in record
+    assert fleet_lanes.catalog_context_window({"context_window": "32768"}) == 32768
+    assert fleet_lanes.catalog_context_window({"context_window": None}) is None
+    assert fleet_lanes.catalog_context_window({}) is None
