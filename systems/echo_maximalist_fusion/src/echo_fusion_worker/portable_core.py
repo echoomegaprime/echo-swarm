@@ -21,7 +21,6 @@ from maximalist_reconstructed import (
     DeterministicFakeProvider,
     EchoSDKCapabilityAdapter,
     FusionEngine,
-    JsonFileMemoryAdapter,
     JsonFilePerformanceAdapter,
     JsonRunStateStore,
     ProviderRegistry,
@@ -34,6 +33,7 @@ from maximalist_reconstructed import (
 )
 from maximalist_reconstructed.providers import HTTPJSONTransport
 
+from .context_budget import BoundedMemoryAdapter, bound_capability_catalog
 from .factory import register_profile
 
 CORE_PROFILE = "MAXIMALIST_RECONSTRUCTED"
@@ -144,7 +144,8 @@ class PortableCoreEngine:
             )
         self.runtime = runtime
         self.state_store = JsonRunStateStore(state_dir)
-        self.memory = JsonFileMemoryAdapter(memory_file or Path(state_dir) / "memory.json")
+        # Memories ride on every seat call; the worker bounds how many (context_budget).
+        self.memory = BoundedMemoryAdapter(memory_file or Path(state_dir) / "memory.json")
         self.performance = JsonFilePerformanceAdapter(
             performance_file or Path(state_dir) / "performance.json"
         )
@@ -173,7 +174,8 @@ class PortableCoreEngine:
             else os.environ.get("MAXIMALIST_FALLBACK_CONFIG", "").strip()
         )
         self.explicit_fallback_configured = bool(selected_fallback_config)
-        self.capability_catalog = CapabilityCatalog.load()
+        # Capability payloads also ride on every seat call; lower each payload bound (context_budget).
+        self.capability_catalog = bound_capability_catalog(CapabilityCatalog.load())
         selected_profile = (
             capability_profile
             or os.environ.get("MAXIMALIST_CAPABILITY_PROFILE", "").strip()
