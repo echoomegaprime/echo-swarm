@@ -12,7 +12,8 @@ swarm seat needs so that one CLI cannot end a whole run:
 * ``GrokSessionAdapter`` - same interface as the wheel adapters.
 * ``BoundedSessionRunner`` - a deadline that terminates the CLI and raises ``ProviderError`` (the
   core turns a bare timeout into ``UncertainCallError``, which blocks the run), a hard output bound,
-  and a child environment without API-key or gate credentials.
+  and an allowlisted child environment: only the operating-system basics plus that CLI's own login
+  location reach it, never the worker's gate, sovereign-key or API-key settings.
 * ``SessionSeatAdapter`` - fails the seat when a reply is larger than the reserved output envelope
   (the CLIs have no max-tokens flag, and the core aborts the run on an overrun), and caches probes so
   ``/health`` does not start a CLI on every poll.
@@ -34,7 +35,7 @@ import signal
 import subprocess
 import time
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -56,6 +57,10 @@ SESSION_CONCURRENCY_ENV = "MAXIMALIST_SESSION_CONCURRENCY"
 SESSION_MODELS_ENV = "MAXIMALIST_SESSION_MODELS"
 SESSION_TIMEOUT_ENV = "MAXIMALIST_SESSION_TIMEOUT_SECONDS"
 SESSION_OUTPUT_ENV = "MAXIMALIST_SESSION_OUTPUT_TOKENS"
+# Per CLI: MAXIMALIST_SESSION_<CLI>_BIN (absolute path of the executable) and MAXIMALIST_SESSION_<CLI>_HOME
+# (absolute path of that CLI's own login/config directory, passed to the child as CLI_HOME_VARIABLE[cli]).
+SESSION_BIN_ENV = "MAXIMALIST_SESSION_{cli}_BIN"
+SESSION_HOME_ENV = "MAXIMALIST_SESSION_{cli}_HOME"
 
 SESSION_SUFFIX = "_session"
 SESSION_CLIS = ("codex", "claude", "grok", "gemini")
@@ -66,7 +71,7 @@ SESSION_FAMILIES = {"codex": "openai", "claude": "anthropic", "grok": "xai", "ge
 DEFAULT_SESSION_MODELS: dict[str, tuple[str, ...]] = {
     "codex": ("session-default",),
     "claude": ("sonnet",),
-    "grok": ("grok-4.6", "grok-4.5"),  # the models Grok 1.0.77 lists on the worker host
+    "grok": ("grok-4.7-build-fast", "grok-4.6"),  # Grok 1.0.96 on the worker host; chosen by measured latency
     "gemini": ("session-default",),
 }
 SESSION_METERING = "host_subscription_zero_marginal_cost"
@@ -74,8 +79,29 @@ _ON_VALUES = frozenset({"1", "true", "on", "yes", "default"})
 _OFF_VALUES = frozenset({"", "0", "false", "off", "no"})
 _SAFE_MODEL = re.compile(r"^[A-Za-z0-9._:/-]{1,200}$")
 
-# The CLIs keep their own subscription login. Credentials that would switch a CLI to metered API
-# billing, and the gate credentials this worker holds, are not passed to the child process.
+# The child environment is an allowlist: operating-system basics, plus the variables that point a
+# CLI at its own subscription login (CLI_ENVIRONMENT). Everything else the worker holds (gate base
+# URLs, the sovereign-key file path, API keys, routing settings) never reaches a CLI. The denylist
+# below is applied on top, so an allowlisted name can never carry a metered or gate credential.
+BASE_ENVIRONMENT = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TZ", "TMPDIR", "TMP", "TEMP",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    # Windows process basics (development hosts)
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+    "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+})
+_BASE_PREFIXES = ("LC_",)
+CLI_HOME_VARIABLE = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "grok": "GROK_HOME"}
+CLI_ENVIRONMENT: dict[str, frozenset[str]] = {
+    "codex": frozenset({"CODEX_HOME"}),
+    # CLAUDE_CODE_OAUTH_TOKEN is Claude Code's subscription (setup-token) login, never an API key.
+    "claude": frozenset({"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"}),
+    "grok": frozenset({"GROK_HOME"}),
+    "gemini": frozenset(),
+}
 _SCRUBBED_ENVIRONMENT = re.compile(
     r"(_API_KEY|_SECRET|_SECRET_KEY|_AUTH_TOKEN)$|SOVEREIGN|^ECHO_SDK_"
     r"|^(GOOGLE_GENAI_USE_VERTEXAI|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT"
@@ -106,9 +132,29 @@ def session_output_floor(raw: str | None = None) -> int:
         return 2048
 
 
-def scrubbed_environment(source: dict[str, str] | None = None) -> dict[str, str]:
+def scrubbed_environment(
+    source: dict[str, str] | None = None,
+    *,
+    allowed: frozenset[str] = frozenset(),
+    overrides: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """The environment a CLI child gets: allowlisted names only, minus anything credential-shaped.
+
+    ``allowed`` adds the CLI's own login variables; ``overrides`` sets them explicitly (e.g. GROK_HOME)."""
     values = os.environ if source is None else source
-    return {name: value for name, value in values.items() if not _SCRUBBED_ENVIRONMENT.search(name)}
+    permitted = {name.upper() for name in (*BASE_ENVIRONMENT, *allowed)}
+
+    def keep(name: str) -> bool:
+        upper = name.upper()
+        listed = upper in permitted or upper.startswith(_BASE_PREFIXES)
+        return listed and not _SCRUBBED_ENVIRONMENT.search(name)
+
+    environment = {name: value for name, value in values.items() if keep(name)}
+    for name, value in (overrides or {}).items():
+        if name.upper() not in {item.upper() for item in allowed} or not keep(name):
+            raise ValueError(f"session environment override {name!r} is not an allowlisted CLI variable")
+        environment[name] = value
+    return environment
 
 
 async def _terminate(process: asyncio.subprocess.Process) -> None:
@@ -133,10 +179,13 @@ class BoundedSessionRunner:
 
     timeout_seconds: float = 420.0
     max_output_bytes: int = 4 * 1024 * 1024
+    allowed_environment: frozenset[str] = frozenset()
+    environment_overrides: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.timeout_seconds <= 0 or self.max_output_bytes <= 0:
             raise ValueError("session runner timeout and output bound must be positive")
+        scrubbed_environment({}, allowed=self.allowed_environment, overrides=self.environment_overrides)
 
     async def _exchange(self, process: asyncio.subprocess.Process, payload: bytes) -> tuple[bytes, bytes]:
         async def feed() -> None:
@@ -197,7 +246,9 @@ class BoundedSessionRunner:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=scrubbed_environment(),
+                env=scrubbed_environment(
+                    allowed=self.allowed_environment, overrides=self.environment_overrides
+                ),
                 **options,
             )
         except OSError as exc:
@@ -421,6 +472,11 @@ class SessionSeatAdapter:
         return ready
 
 
+def _default_command(cli: str) -> str:
+    """The adapter's own executable name (slotted dataclasses keep defaults only in their fields)."""
+    return next(item.default for item in fields(_ADAPTERS[cli]) if item.name == "command")
+
+
 def _bounded_int(value: Any, fallback: int, floor: int, ceiling: int) -> int:
     try:
         parsed = int(value)
@@ -462,6 +518,26 @@ def _session_models(clis: tuple[str, ...], raw: str | None = None) -> dict[str, 
     return models
 
 
+def _session_locations(clis: tuple[str, ...], source: dict[str, str] | None = None
+                       ) -> tuple[dict[str, str], dict[str, str]]:
+    """Per-CLI executable and login-directory overrides; both must be absolute paths."""
+    values = os.environ if source is None else source
+    commands: dict[str, str] = {}
+    homes: dict[str, str] = {}
+    for cli in clis:
+        for template, target in ((SESSION_BIN_ENV, commands), (SESSION_HOME_ENV, homes)):
+            name = template.format(cli=cli.upper())
+            raw = (values.get(name) or "").strip()
+            if not raw:
+                continue
+            if not Path(raw).is_absolute():
+                raise ValueError(f"{name} must be an absolute path: {raw!r}")
+            if target is homes and cli not in CLI_HOME_VARIABLE:
+                raise ValueError(f"{name} is not supported: {cli} has no login-directory variable")
+            target[cli] = raw
+    return commands, homes
+
+
 @dataclass(slots=True)
 class SessionSeatPlan:
     """Which CLIs take seats, how many, and the limits that keep one CLI from affecting the rest."""
@@ -474,6 +550,8 @@ class SessionSeatPlan:
     output_tokens: int
     working_directory: Path
     runner: Any = None
+    commands: dict[str, str] = field(default_factory=dict)
+    homes: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls, *, state_dir: str | Path, request_timeout_seconds: float) -> "SessionSeatPlan | None":
@@ -486,6 +564,7 @@ class SessionSeatPlan:
             wanted_timeout = 420.0
         # Strictly inside the controller's own timeout, so the CLI deadline always fires first.
         timeout = min(max(1.0, wanted_timeout), max(1.0, float(request_timeout_seconds) - 5.0))
+        commands, homes = _session_locations(clis)
         return cls(
             clis=clis,
             models=_session_models(clis),
@@ -494,6 +573,8 @@ class SessionSeatPlan:
             timeout_seconds=timeout,
             output_tokens=session_output_floor(),
             working_directory=Path(state_dir) / "session-runtime",
+            commands=commands,
+            homes=homes,
         )
 
     @property
@@ -559,11 +640,23 @@ class SessionSeatPlan:
 
     def register(self, providers: ProviderRegistry, costs: CostTable) -> None:
         """Register one provider per CLI beside ``fleet_gate`` and mark each zero marginal cost."""
-        runner = self.runner or BoundedSessionRunner(timeout_seconds=self.timeout_seconds)
         for cli, name in zip(self.clis, self.provider_names):
-            inner = _ADAPTERS[cli](working_directory=self.working_directory / cli, runner=runner)
+            inner = _ADAPTERS[cli](
+                working_directory=self.working_directory / cli,
+                runner=self.runner or self.runner_for(cli),
+                **({"command": self.commands[cli]} if cli in self.commands else {}),
+            )
             providers.register(name, SessionSeatAdapter(cli=cli, inner=inner))
             costs.free_providers.add(name)
+
+    def runner_for(self, cli: str) -> BoundedSessionRunner:
+        """One runner per CLI: each child sees only its own login variables, never another CLI's."""
+        overrides = {CLI_HOME_VARIABLE[cli]: self.homes[cli]} if cli in self.homes else {}
+        return BoundedSessionRunner(
+            timeout_seconds=self.timeout_seconds,
+            allowed_environment=CLI_ENVIRONMENT[cli],
+            environment_overrides=overrides,
+        )
 
     def check_output_budget(self, registry: SeatRegistry, *, per_call_cap: int, max_output_tokens: int) -> None:
         """Fail at start, not mid-run, when the first pass alone cannot be reserved."""
@@ -591,4 +684,7 @@ class SessionSeatPlan:
             "reserved_output_tokens": self.output_tokens,
             "metering": SESSION_METERING,
             "trinity_and_planner": "fleet_gate",
+            "commands": {cli: self.commands.get(cli, _default_command(cli)) for cli in self.clis},
+            "login_directories": {cli: self.homes[cli] for cli in self.clis if cli in self.homes},
+            "child_environment": "allowlist",
         }

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -16,7 +17,7 @@ CORE_WHEEL = (REPO_ROOT / "systems" / "maximalist_reconstructed_core" / "vendor"
 sys.path.insert(0, str(CORE_WHEEL))
 sys.path.insert(0, str(REPO_ROOT / "systems" / "echo_maximalist_fusion" / "src"))
 
-from maximalist_reconstructed import CostTable  # noqa: E402
+from maximalist_reconstructed import CostTable, ProviderRegistry  # noqa: E402
 from maximalist_reconstructed.control import (  # noqa: E402
     BudgetExceeded,
     BudgetPolicy,
@@ -81,6 +82,8 @@ SESSION_ENV = (
     "MAXIMALIST_REQUEST_TIMEOUT_SECONDS",
     "MAXIMALIST_FLEET_CONCURRENCY",
     "MAXIMALIST_PROVIDER_CONCURRENCY",
+    *(f"MAXIMALIST_SESSION_{cli.upper()}_{kind}" for cli in session_seats.SESSION_CLIS for kind in ("BIN", "HOME")),
+    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK_HOME",
 )
 BUDGET = type("B", (), {"max_calls": 120, "max_cost_usd": 5, "max_wall_s": 1200})()
 
@@ -254,16 +257,82 @@ def test_runner_passes_stdin_and_reports_exit_code_and_streams(tmp_path: Path) -
     assert result.return_code == 3 and result.stdout.strip() == "HELLO" and result.stderr.strip() == "warn"
 
 
-def test_runner_does_not_pass_metered_or_gate_credentials_to_the_cli(tmp_path: Path, monkeypatch) -> None:
-    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "XAI_API_KEY", "GEMINI_API_KEY",
+def _child_names(runner: BoundedSessionRunner, tmp_path: Path) -> dict[str, str]:
+    code = "import os, json; print(json.dumps(dict(os.environ)))"
+    result = asyncio.run(runner.run(sys.executable, ["-c", code], input_text="", working_directory=tmp_path))
+    return json.loads(result.stdout)
+
+
+SECRET_SHAPED = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "XAI_API_KEY", "GEMINI_API_KEY",
                  "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "ECHO_SDK_API_KEY",
-                 "FUSION_SOVEREIGN_KEY_FILE", "STRIPE_SECRET"):
+                 "FUSION_SOVEREIGN_KEY_FILE", "STRIPE_SECRET")
+# Names the live worker unit sets that carry no credential: the old denylist let them through.
+WORKER_SETTINGS = ("FUSION_GATE_BASE", "MAXIMALIST_SDK_BASE_URL", "MAXIMALIST_STATE_DIR",
+                   "MAXIMALIST_FLEET_ROSTER", "SESSION_SEAT_MARKER")
+
+
+def test_runner_environment_is_an_allowlist_not_a_denylist(tmp_path: Path, monkeypatch) -> None:
+    for name in (*SECRET_SHAPED, *WORKER_SETTINGS):
         monkeypatch.setenv(name, "must-not-leak")
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "subscription-login-stays")
-    monkeypatch.setenv("SESSION_SEAT_MARKER", "kept")
-    result = _python("import os, json; print(json.dumps(sorted(k for k, v in os.environ.items() "
-                     "if v in ('must-not-leak', 'subscription-login-stays', 'kept'))))", cwd=tmp_path)
-    assert json.loads(result.stdout) == ["CLAUDE_CODE_OAUTH_TOKEN", "SESSION_SEAT_MARKER"]
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-subscription-login")
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    child = _child_names(BoundedSessionRunner(), tmp_path)
+    assert not [name for name, value in child.items() if value == "must-not-leak"]
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in child  # another CLI's login is not this child's business
+    assert child.get("LC_ALL") == "C.UTF-8" and "PATH" in child
+    assert set(child) <= {name for name in os.environ if name.upper() in session_seats.BASE_ENVIRONMENT
+                          or name.upper().startswith("LC_")}
+
+
+def test_each_cli_runner_carries_only_its_own_login_variables(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-subscription-login")
+    monkeypatch.setenv("CODEX_HOME", "/srv/codex-home")
+    monkeypatch.setenv("FUSION_GATE_BASE", "must-not-leak")
+    plan = SessionSeatPlan(clis=("codex", "claude", "grok"), models={}, seats_per_cli=1, concurrency=1,
+                           timeout_seconds=30.0, output_tokens=2048, working_directory=tmp_path,
+                           homes={"grok": str(tmp_path / "grok-home")})
+    children = {cli: _child_names(plan.runner_for(cli), tmp_path) for cli in ("codex", "claude", "grok")}
+    assert children["claude"]["CLAUDE_CODE_OAUTH_TOKEN"] == "claude-subscription-login"
+    assert children["codex"]["CODEX_HOME"] == "/srv/codex-home"
+    assert children["grok"]["GROK_HOME"] == str(tmp_path / "grok-home")
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in children["codex"] and "CLAUDE_CODE_OAUTH_TOKEN" not in children["grok"]
+    assert "GROK_HOME" not in children["claude"] and "CODEX_HOME" not in children["grok"]
+    assert all("FUSION_GATE_BASE" not in child for child in children.values())
+
+
+def test_runner_refuses_an_override_outside_the_cli_allowlist() -> None:
+    with pytest.raises(ValueError):
+        BoundedSessionRunner(allowed_environment=frozenset({"GROK_HOME"}),
+                             environment_overrides={"XAI_API_KEY": "x"})
+    with pytest.raises(ValueError):
+        BoundedSessionRunner(environment_overrides={"GROK_HOME": "/tmp/g"})  # not allowed for this runner
+
+
+def test_cli_executables_and_login_directories_come_from_absolute_paths(tmp_path: Path, monkeypatch) -> None:
+    grok_bin = tmp_path / "grok-1.0.96" / "grok"
+    monkeypatch.setenv("MAXIMALIST_SESSION_SEATS", "1")
+    monkeypatch.setenv("MAXIMALIST_SESSION_GROK_BIN", str(grok_bin))
+    monkeypatch.setenv("MAXIMALIST_SESSION_GROK_HOME", str(tmp_path / "grok-swarm"))
+    plan = SessionSeatPlan.from_env(state_dir=tmp_path, request_timeout_seconds=180)
+    assert plan.commands == {"grok": str(grok_bin)} and plan.homes == {"grok": str(tmp_path / "grok-swarm")}
+    providers, costs = ProviderRegistry(), CostTable()
+    plan.register(providers, costs)
+    grok = providers.adapter_for("grok_session").inner
+    assert grok.command == str(grok_bin)
+    assert grok.runner.environment_overrides == {"GROK_HOME": str(tmp_path / "grok-swarm")}
+    assert providers.adapter_for("codex_session").inner.command == "codex"
+    described = plan.describe()
+    assert described["commands"] == {"codex": "codex", "claude": "claude", "grok": str(grok_bin)}
+    assert described["login_directories"] == {"grok": str(tmp_path / "grok-swarm")}
+    assert described["child_environment"] == "allowlist"
+    monkeypatch.setenv("MAXIMALIST_SESSION_GROK_BIN", "grok-relative")
+    with pytest.raises(ValueError):
+        SessionSeatPlan.from_env(state_dir=tmp_path, request_timeout_seconds=180)
+    monkeypatch.delenv("MAXIMALIST_SESSION_GROK_BIN")
+    monkeypatch.setenv("MAXIMALIST_SESSION_SEATS", "gemini")
+    monkeypatch.setenv("MAXIMALIST_SESSION_GEMINI_HOME", str(tmp_path))
+    with pytest.raises(ValueError):
+        SessionSeatPlan.from_env(state_dir=tmp_path, request_timeout_seconds=180)
 
 
 def test_runner_timeout_terminates_the_cli_and_raises_a_provider_error(tmp_path: Path) -> None:
@@ -394,7 +463,7 @@ def test_opt_in_on_mixes_twelve_session_seats_without_gemini(tmp_path: Path, mon
     assert len(session) == 12 and all(len(items) == 4 for items in by_provider.values())
     assert {seat.model for seat in by_provider["codex_session"]} == {"session-default"}
     assert {seat.model for seat in by_provider["claude_session"]} == {"sonnet"}
-    assert [seat.model for seat in by_provider["grok_session"]] == ["grok-4.6", "grok-4.5", "grok-4.6", "grok-4.5"]
+    assert [seat.model for seat in by_provider["grok_session"]] == list(session_seats.DEFAULT_SESSION_MODELS["grok"]) * 2
     assert {(seat.provider, seat.provider_family, seat.independence_group) for seat in session} == {
         ("codex_session", "openai", "openai"), ("claude_session", "anthropic", "anthropic"),
         ("grok_session", "xai", "xai")}
