@@ -34,6 +34,8 @@ from maximalist_reconstructed.config import ROLE_FAMILIES, SeatConfig, SeatRegis
 from maximalist_reconstructed.control import PricingRate
 from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest
 
+from .session_seats import is_session_provider, session_output_floor
+
 FLEET_PROVIDER = "fleet_gate"
 LANE_SEPARATOR = "::"
 ROSTER_SCHEMA = "echo.maximalist.fleet-roster.v1"
@@ -456,8 +458,18 @@ def fleet_registry(roster: FleetRoster, seat_count: int = SEAT_COUNT) -> SeatReg
 class FleetProviderRegistry(ProviderRegistry):
     """Registry that widens the reserved output envelope for lanes listed in ``_OUTPUT_FLOOR_RULES``."""
 
+    def fallback_targets_for(self, request: ProviderRequest) -> list[Any]:
+        # A failed subscription-CLI seat stays failed: no configured fallback may answer in its place.
+        return [] if is_session_provider(request.provider) else super().fallback_targets_for(request)
+
     def prepare(self, request: ProviderRequest, **kwargs: Any) -> tuple[Any, ProviderRequest]:
         adapter, resolved = super().prepare(request, **kwargs)
+        if is_session_provider(resolved.provider):
+            # The CLIs have no max-tokens flag; the seat reserves the session envelope instead.
+            floor = session_output_floor()
+            if floor > int(resolved.max_output_tokens):
+                resolved = replace(resolved, max_output_tokens=floor)
+            return adapter, resolved
         if LANE_SEPARATOR in str(resolved.model):
             provider, model = split_lane_ref(str(resolved.model))
             floor = lane_output_floor(provider, model)

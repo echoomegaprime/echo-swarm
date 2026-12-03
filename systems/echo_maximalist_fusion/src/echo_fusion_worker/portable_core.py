@@ -239,6 +239,11 @@ class PortableCoreEngine:
                 max_calls=capability_limit,
             )
         self.fleet_roster = None
+        self.session_seats = None
+        from .session_seats import SESSION_SEATS_ENV, SessionSeatPlan, requested_session_clis
+
+        if runtime != "fleet_live" and requested_session_clis():
+            raise ValueError(f"{SESSION_SEATS_ENV} is only supported with MAXIMALIST_RUNTIME=fleet_live")
         if runtime == "fleet_live":
             # Heterogeneous roster over gate-brokered lanes (see fleet_lanes). The ANVIL
             # adapter built above is discarded; capabilities and memory are shared.
@@ -248,12 +253,33 @@ class PortableCoreEngine:
             self.registry = fleet_registry(self.fleet_roster)
             self.providers = build_fleet_providers(self.fleet_roster)
             self.costs = self.fleet_roster.cost_table()
+            # Opt-in subscription-CLI seats (see session_seats). Unset = today's fleet_gate-only layout.
+            self.session_seats = SessionSeatPlan.from_env(
+                state_dir=state_dir,
+                request_timeout_seconds=self._positive_float(
+                    os.environ.get("MAXIMALIST_REQUEST_TIMEOUT_SECONDS"), 180.0, 900.0
+                ),
+            )
+            if self.session_seats is not None:
+                self.registry = self.session_seats.mix_into(self.registry)
+                self.session_seats.register(self.providers, self.costs)
+                self.session_seats.check_output_budget(
+                    self.registry,
+                    per_call_cap=self._positive_int(
+                        os.environ.get("MAXIMALIST_MAX_OUTPUT_PER_CALL"), 1024, 4096
+                    ),
+                    max_output_tokens=self._positive_int(
+                        os.environ.get("MAXIMALIST_MAX_OUTPUT_TOKENS"), 100_000, 250_000
+                    ),
+                )
         if selected_fallback_config:
             self.providers.load_fallback_config(selected_fallback_config)
 
     @property
     def metadata(self) -> dict[str, Any]:
+        session = {"session_seats": self.session_seats.describe()} if self.session_seats else {}
         return {
+            **session,
             "profile": CORE_PROFILE,
             "historical_parity": HISTORICAL_PARITY,
             "core_version": CORE_VERSION,
@@ -366,7 +392,10 @@ class PortableCoreEngine:
                 os.environ.get("MAXIMALIST_PROVIDER_CONCURRENCY"), 1, 4
             ),
             provider_concurrency=(
-                {"fleet_gate": self._positive_int(os.environ.get("MAXIMALIST_FLEET_CONCURRENCY"), 8, 16)}
+                {
+                    "fleet_gate": self._positive_int(os.environ.get("MAXIMALIST_FLEET_CONCURRENCY"), 8, 16),
+                    **(self.session_seats.provider_concurrency() if self.session_seats else {}),
+                }
                 if self.runtime == "fleet_live"
                 else {}
             ),
