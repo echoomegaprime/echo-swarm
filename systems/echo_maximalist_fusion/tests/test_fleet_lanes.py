@@ -349,7 +349,7 @@ def test_reasoning_seat_lanes_get_the_wider_envelope_in_every_phase(monkeypatch)
     for provider, model in (("deepseek", "deepseek-chat"), ("deepseek", "deepseek-v4-flash"),
                             ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"), ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
                             ("fireworks", "accounts/fireworks/models/llama-v3p3-70b-instruct"),
-                            ("xai", "grok-4.20-0309-non-reasoning"), ("google", "gemini-2.5-flash")):
+                            ("xai", "grok-4.20-0309-non-reasoning"), ("google", "gemini-2.5-flash-lite")):
         assert lane_output_floor(provider, model) == 0, (provider, model)
     registry = FleetProviderRegistry()
     registry.register(FLEET_PROVIDER, _Adapter())
@@ -358,6 +358,34 @@ def test_reasoning_seat_lanes_get_the_wider_envelope_in_every_phase(monkeypatch)
     _, reasoning = registry.prepare(ProviderRequest(model="deepseek::deepseek-v4-pro", **base))
     _, plain = registry.prepare(ProviderRequest(model="cloudflare::@cf/meta/llama-3.3-70b-instruct-fp8-fast", **base))
     assert reasoning.max_output_tokens == 2048 and plain.max_output_tokens == 512
+
+
+def test_gemini_thinking_flash_lanes_reserve_the_wider_envelope(monkeypatch) -> None:
+    """2026-12-03 run_62e628f9: google::gemini-2.5-flash wrote 764 completion tokens against the 512-token
+    seat reservation (the gate does not bound Gemini thinking tokens by max_tokens) and the core aborted the
+    whole run with BudgetExceeded. gemini-3.5-flash reached 898. flash-lite honors the cap (stops at 512)."""
+    from maximalist_reconstructed.providers import ProviderRequest
+    from echo_fusion_worker.fleet_lanes import FLEET_PROVIDER, FleetProviderRegistry, lane_output_floor
+
+    class _Adapter:
+        name = FLEET_PROVIDER
+
+    monkeypatch.delenv("MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS", raising=False)
+    for model in ("gemini-2.5-flash", "gemini-3.5-flash"):
+        assert lane_output_floor("google", model) == 2048, model
+    for model in ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"):
+        assert lane_output_floor("google", model) == 0, model
+    registry = FleetProviderRegistry()
+    registry.register(FLEET_PROVIDER, _Adapter())
+    for phase in ("independent", "retask", "critique", "verify"):
+        _, resolved = registry.prepare(ProviderRequest(model="google::gemini-2.5-flash", provider=FLEET_PROVIDER,
+                                                       seat_id="seat_01", role="planner", prompt="p", context={},
+                                                       phase=phase, max_output_tokens=512))
+        assert resolved.max_output_tokens == 2048, phase
+        _, lite = registry.prepare(ProviderRequest(model="google::gemini-2.5-flash-lite", provider=FLEET_PROVIDER,
+                                                   seat_id="seat_02", role="critic", prompt="p", context={},
+                                                   phase=phase, max_output_tokens=512))
+        assert lite.max_output_tokens == 512, phase
 
 
 def test_claude_cli_pool_lanes_are_trinity_only_judge_and_subscription_priced() -> None:
