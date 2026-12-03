@@ -327,7 +327,7 @@ def test_gpt6_lanes_get_a_wider_reserved_output_envelope() -> None:
     assert seat.max_output_tokens == 512
 
 
-def test_reasoning_seat_lanes_get_the_wider_envelope_in_every_phase() -> None:
+def test_reasoning_seat_lanes_get_the_wider_envelope_in_every_phase(monkeypatch) -> None:
     """2026-12-03: at the 512-token seat cap these lanes spent the whole cap reasoning and returned no
     text (arcanum_sdk.llm_calls: completion_tokens == 512 on every empty call). With 2048 they answer
     with < 700 completion tokens. Two such failures in a row also open the shared fleet_gate circuit."""
@@ -337,6 +337,8 @@ def test_reasoning_seat_lanes_get_the_wider_envelope_in_every_phase() -> None:
     class _Adapter:
         name = FLEET_PROVIDER
 
+    monkeypatch.delenv("MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS", raising=False)
+    monkeypatch.delenv("MAXIMALIST_FLEET_TRINITY_OUTPUT_TOKENS", raising=False)
     for provider, model in (("deepseek", "deepseek-v4-pro"), ("deepseek", "deepseek-reasoner"),
                             ("fireworks", "accounts/fireworks/models/minimax-m3"),
                             ("together", "MiniMaxAI/MiniMax-M3"),
@@ -344,7 +346,8 @@ def test_reasoning_seat_lanes_get_the_wider_envelope_in_every_phase() -> None:
                             ("fireworks", "accounts/fireworks/models/qwen3p8-max"),
                             ("fireworks", "accounts/fireworks/models/gpt-oss-120b")):
         assert lane_output_floor(provider, model) == 2048, (provider, model)
-    for provider, model in (("deepseek", "deepseek-chat"), ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+    for provider, model in (("deepseek", "deepseek-chat"), ("deepseek", "deepseek-v4-flash"),
+                            ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"), ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
                             ("fireworks", "accounts/fireworks/models/llama-v3p3-70b-instruct"),
                             ("xai", "grok-4.20-0309-non-reasoning"), ("google", "gemini-2.5-flash")):
         assert lane_output_floor(provider, model) == 0, (provider, model)
