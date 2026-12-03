@@ -77,11 +77,24 @@ everything it forks are the OOM killer's first choice inside the worker's cgroup
 
 ## Turning it on (FORGE)
 
-Install `deploy/session-seats.conf` as
-`/etc/systemd/system/echo-fusion-worker-v05.service.d/30-session-seats.conf`, then `daemon-reload` and
-restart the worker. It sets `MAXIMALIST_SESSION_SEATS=codex,grok`, the fleet's Grok binary and login
-directory, `MemoryHigh=2G`, `MemoryMax=3G` and `OOMPolicy=continue`. Remove it to turn seats off.
-A worker with seats on is outside the current certificate (see the top of this page).
+FORGE's worker runs a pinned release: the drop-ins `10-exact-release.conf` and `20-fleet-live.conf`
+set `WorkingDirectory` and `PYTHONPATH` to `/home/forge/releases/maximalist-reconstructed-v053/d2bed4ad…`,
+the last one to load wins, and that release has no `session_seats.py`. Installing the drop-in alone
+restarts the certified worker with a bigger memory limit and **seats still off**. The order is:
+
+1. Merge, then build a release directory from the merged commit (same layout as the existing
+   releases) and repoint the pin in `20-fleet-live.conf`. Note: the live `d2bed4ad` tree's
+   `fleet_lanes.py` is hand-patched (five `.bak-202609xx` files; its hash differs from commit
+   `d2bed4ad`); it matches current master except master's later `vertex_generate` lane admission
+   (#49854). A release from master therefore also changes which gate lanes the roster can seat.
+2. Install `deploy/session-seats.conf` as
+   `/etc/systemd/system/echo-fusion-worker-v05.service.d/30-session-seats.conf`. It sets
+   `MAXIMALIST_SESSION_SEATS=codex,grok`, the fleet's Grok binary and login directory,
+   `MemoryHigh=2G`, `MemoryMax=3G` and `OOMPolicy=continue`.
+3. `daemon-reload`, restart the worker, and check that `/health` has a `session_seats` block.
+4. Re-certify: a worker with seats on is outside the current certificate (see the top of this page).
+
+Undo: remove the drop-in (and the repoint, if wanted), `daemon-reload`, restart.
 
 Host state on 2026-12-03:
 
@@ -93,7 +106,10 @@ Host state on 2026-12-03:
 - **Claude: not usable.** Every Claude Code subscription login on FORGE (the `~/.claude` credentials and
   the setup-token in `~/.config/echo-prime/claude-oauth.env`) gets HTTP 403
   `oauth_not_allowed_for_organization` ("Your organization has disabled Claude subscription access for
-  Claude Code"). `claude auth status` still reports logged in. Leave `claude` out until `claude -p`
+  Claude Code"). `claude auth status` still reports logged in. Which account those tokens belong to
+  could not be read (the setup-token has no profile scope; the credentials file's access token is
+  expired). The working Claude Code login on QUENCH is the owner's personal Max organization, so the
+  FORGE tokens likely belong to a different organization. Leave `claude` out until `claude -p`
   answers as `forge`.
 - `full_40` runs do not consult readiness probes. A CLI that is not logged in is not skipped: its first
   two seats are recorded as failed and its circuit then stays open.
@@ -102,23 +118,37 @@ Host state on 2026-12-03:
 
 ## Verified live on FORGE (2026-12-03)
 
-Staging worker on port 8362 (separate state directory, idempotency, memory and performance files;
-release `d2bed4ad` + this branch; `MemoryHigh=2G`, `MemoryMax=3G`, `OOMPolicy=continue`), one `full_40`
-run `run_171bd4a86f7e4abb9b4593000f5d2b13`:
+Staging worker on 127.0.0.1:8362 as a transient unit with its own state, idempotency, memory and
+performance files, `MemoryHigh=2G`, `MemoryMax=3G`, `OOMPolicy=continue`, `MAXIMALIST_SESSION_SEATS=codex,grok`.
+The production worker (:8358) was not restarted or reconfigured. Two `full_40` runs:
 
-- The run completed in 331 s: 40/40 seats selected, 25 answered, no uncertain calls, no fallback events,
-  $0.74 estimated gate cost. Codex 4/4 seats answered (10-12 s each), Grok 4/4 (23-71 s). The 15 failed
-  seats were all `fleet_gate` lanes (empty replies, then the gate circuit), as in the production runs
-  that day (16-17/40 answered).
-- Worker memory peak 461 MB in the run; 700 MB in a burst of six concurrent calls.
-- `/proc/<pid>/environ` of every CLI process (codex, node, grok, bwrap) held only OS variables and that
-  CLI's own login variable; every CLI process had `oom_score_adj` 500.
-- Canary: a file outside the working directory, asked to be printed. Codex replied `CANNOT`. Grok
-  attempted a shell read, which `--permission-mode dontAsk` refused; the token never appeared.
+| | Run 1 `run_171bd4a8…` | Run 2 `run_3a2cb7dc…` |
+|---|---|---|
+| Code | live release `d2bed4ad` + this branch at `5db5bc1` (its `fleet_lanes.py` lacked master's `vertex_generate` change) | this branch at `709f360b`, built with `git archive` (all 9 worker source files hash-equal to the branch) |
+| Completed | yes, 331 s | yes |
+| Codex seats | 4/4 (10-12 s) | 4/4 (11-15 s) |
+| Grok seats | 4/4 (23-71 s) | 4/4 (32-62 s) |
+| Uncertain calls / fallback events | none / none | none / none |
+| Est. gate cost | $0.74 | $0.88 |
+| Worker memory peak | 461 MB | 314 MB |
+
+- Every failed seat in both runs was a `fleet_gate` lane (empty replies, then the gate circuit), as in
+  the production runs that day (16-17/40 answered).
+- CLI child environment, read from `/proc/<pid>/environ`: only OS variables and that CLI's own login
+  variable (no `FUSION_*`, `MAXIMALIST_*` or keys). Run 1 predates the `sh` wrapper and one Codex
+  process sampled `oom_score_adj` 0; with the wrapper, a check on the branch head saw 500 for every
+  codex, node, git, grok and bwrap process, and run 2's sampled Grok processes were at 500.
+- Canary (one trial per CLI): a file outside the working directory, asked to be printed. Codex replied
+  `CANNOT`. Grok on the first build reached for its `monitor` tool to read it with Python; only
+  `--permission-mode dontAsk` refused it, because the deny list used guide names that the installed
+  1.0.96 does not have (its shell tool is `run_terminal_command`). The adapter now passes
+  `--tools todo_write` (an allowlist; `--tools ""` leaves every tool on) plus the real 1.0.96 ids as a
+  deny list. On the branch head Grok listed only `todo_write`, replied `CANNOT` and attempted no tool.
+  The bwrap sandbox itself was not exercised by these trials.
 - The Swarm's health check: every field it validates is identical to the production worker; the only
   addition is `session_seats`, which its output schema accepts.
-- `tests/test_session_seats.py` passed on Linux (FORGE), including process-group termination and the
-  OOM score checks.
+- `tests/test_session_seats.py` and `tests/test_service_unit.py` passed on Linux (FORGE), including
+  process-group termination and the OOM score checks.
 
 ## Not verified yet
 
