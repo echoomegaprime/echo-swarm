@@ -75,26 +75,38 @@ so one CLI's login variable never reaches another CLI.
 On Linux the CLI starts through `sh -c 'echo 500 > /proc/self/oom_score_adj; exec "$@"'`, so the CLI and
 everything it forks are the OOM killer's first choice inside the worker's cgroup.
 
-## Turning it on (FORGE)
+## Production on FORGE (since 2026-12-03 06:33 UTC)
 
-FORGE's worker runs a pinned release: the drop-ins `10-exact-release.conf` and `20-fleet-live.conf`
-set `WorkingDirectory` and `PYTHONPATH` to `/home/forge/releases/maximalist-reconstructed-v053/d2bed4ad…`,
-the last one to load wins, and that release has no `session_seats.py`. Installing the drop-in alone
-restarts the certified worker with a bigger memory limit and **seats still off**. The order is:
+`echo-fusion-worker-v05` (:8358) runs with seats on. Its drop-ins:
 
-1. Merge, then build a release directory from the merged commit (same layout as the existing
-   releases) and repoint the pin in `20-fleet-live.conf`. Note: the live `d2bed4ad` tree's
-   `fleet_lanes.py` is hand-patched (five `.bak-202609xx` files; its hash differs from commit
-   `d2bed4ad`); it matches current master except master's later `vertex_generate` lane admission
-   (#49854). A release from master therefore also changes which gate lanes the roster can seat.
-2. Install `deploy/session-seats.conf` as
-   `/etc/systemd/system/echo-fusion-worker-v05.service.d/30-session-seats.conf`. It sets
-   `MAXIMALIST_SESSION_SEATS=codex,grok`, the fleet's Grok binary and login directory,
-   `MemoryHigh=2G`, `MemoryMax=3G` and `OOMPolicy=continue`.
-3. `daemon-reload`, restart the worker, and check that `/health` has a `session_seats` block.
-4. Re-certify: a worker with seats on is outside the current certificate (see the top of this page).
+- `20-fleet-live.conf` (the last pin to load) pins `WorkingDirectory` and `PYTHONPATH` to
+  `/home/forge/releases/maximalist-reconstructed-v053/02902cea…`. That release was built with
+  `git archive` from the merge of PR #20 (worker subtree `49683ca6`); its `RELEASE_SOURCE.txt` records
+  this.
+- `30-session-seats.conf` is `deploy/session-seats.conf`: `codex,grok`, the fleet Grok binary and login
+  directory, `MemoryHigh=2G`, `MemoryMax=3G`, `OOMPolicy=continue`.
 
-Undo: remove the drop-in (and the repoint, if wanted), `daemon-reload`, restart.
+The previous release, `d2bed4ad`, is kept. Its `fleet_lanes.py` was hand-patched and equals this
+branch minus the session hooks and `vertex_generate` lane admission (#49854). That admission only
+matters when the roster is built, and the roster unit already builds from a release that has it. The
+drop-in directory as it was before the switch is in
+`/var/backups/echo-fusion-worker-v05/20261203T063334Z`.
+
+**Rollback** (manual; run as root):
+
+1. Copy `20-fleet-live.conf` from the backup directory back into
+   `/etc/systemd/system/echo-fusion-worker-v05.service.d/`.
+2. Remove `30-session-seats.conf`.
+3. `systemctl daemon-reload`.
+4. When `/health` shows `active_runs` 0, `systemctl restart echo-fusion-worker-v05` and check that
+   `/health` has no `session_seats` block.
+
+The daily roster reload (`echo-maximalist-worker-roster-reload.sh`, after the 09:24 roster build)
+restarts the worker when it is idle. It keeps these drop-ins.
+
+**Certification:** the worker was already without a bound certificate before the switch.
+`recert-config.json` still names `b069ab08`, so recert fails closed (`deployed_worker_tree_drift`).
+The new target and the blockers that predate this change are in PR #21.
 
 Host state on 2026-12-03:
 
@@ -152,12 +164,32 @@ The production worker (:8358) was not restarted or reconfigured. Two `full_40` r
   `Deno` and `fetch` all fail, and its globals are only the language built-ins. The tools it can call
   are `apply_patch`, the sub-agent tools, `update_plan` and `web__run`, none of which reads files.
   Asked to read a note in its own working directory and `/etc/hostname`, it could read neither. A
-  Codex seat therefore cannot read files such as `~/.echo_sovereign_key`, even though it runs as
-  `forge`.
+  Codex sub-agent (started with `spawn_agent`) has the same tools and could not read the note either.
+  A Codex seat therefore has no tool that reads files such as `~/.echo_sovereign_key`, even though it
+  runs as `forge`.
 - The Swarm's health check: every field it validates is identical to the production worker; the only
   addition is `session_seats`, which its output schema accepts.
 - `tests/test_session_seats.py` and `tests/test_service_unit.py` passed on Linux (FORGE), including
   process-group termination and the OOM score checks.
+
+## Production canary (2026-12-03, after the switch)
+
+One run, `run_1e8ba7dc…`, posted directly to :8358. The pass criteria were written before the run.
+It passed them all:
+
+- completed in 257 s;
+- Codex 4/4 and Grok 4/4;
+- no uncertain calls and 0 fallback events;
+- worker memory peak 260 MB.
+
+Successful seats were 27/40, against 16-17/40 before. Every failure was a `fleet_gate` lane:
+`deepseek-v4-pro`, two Fireworks models and the Cloudflare llama lane.
+
+Only Grok children were caught by the process sampler during this run. The environment and OOM-score
+evidence for Codex children comes from the staging runs above.
+
+The Swarm MCP health check (`swarm_maximalist_health`, the app's validator) accepts the worker:
+`ready`, 40 ready seats, plus the `session_seats` block.
 
 ## Not verified yet
 
