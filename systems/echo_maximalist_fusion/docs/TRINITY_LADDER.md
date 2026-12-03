@@ -77,6 +77,30 @@ own subscription login on the worker host, the same path the session seats use. 
   - A failed Codex judge call is a failed call.
   - ChatGPT usage limits are shared with every Codex session on the host.
 - **Grok:** the same pin syntax would move Grok to its CLI (`grok_session::grok-4.6`) as a config change only.
+- **Deploy:**
+  - `deploy/roster-trinity-pins.conf` is the roster unit's `30-trinity-pins.conf`: the ladder plus the Codex binary for the canary.
+  - `deploy/session-seats.conf` gives the worker the same binary.
+  - Install the worker drop-in and confirm `/health` shows the 0.173.0 path before rebuilding the roster.
+- **Staging (2026-12-03, run_479ca3ca):**
+  - 70/70 calls, 0 failed, 3 fusion passes.
+  - The Trinity was Opus, GPT-6 Astra and Grok; all three views were kept.
+  - The Codex judge used 663 to 990 of its 4096 output tokens.
+  - The observer's journey checks all passed.
+
+## Run output cap
+
+`MAXIMALIST_MAX_OUTPUT_TOKENS` (code default 100000) caps the output tokens a run may reserve. Reserved
+output depends on routing:
+- Staging run run_b132386a stopped `blocked_budget` at 99,840 reserved, after all three Trinity passes.
+  Retask and verify calls had gone to 2048-token lanes.
+- Worst case:
+  - seats: about 50K;
+  - 20 retask, critique and verify calls at 2048: 40,960;
+  - the Trinity: 30,720;
+  - decompose: 512.
+
+  That is about 122K, or 128K if Nemotron replaces Grok.
+- `deploy/session-seats.conf` therefore sets 150000. The per-run $5 cost cap is unchanged.
 
 ## Never silent
 

@@ -89,8 +89,9 @@ restarts the certified worker with a bigger memory limit and **seats still off**
    (#49854). A release from master therefore also changes which gate lanes the roster can seat.
 2. Install `deploy/session-seats.conf` as
    `/etc/systemd/system/echo-fusion-worker-v05.service.d/30-session-seats.conf`. It sets
-   `MAXIMALIST_SESSION_SEATS=codex,grok`, the fleet's Grok binary and login directory,
-   `MemoryHigh=2G`, `MemoryMax=3G` and `OOMPolicy=continue`.
+   `MAXIMALIST_SESSION_SEATS=codex,grok`, the fleet's Grok binary and login directory, the Codex
+   0.173.0 binary (`MAXIMALIST_SESSION_CODEX_BIN`, needed for the GPT-6 Astra judge), the run output
+   cap `MAXIMALIST_MAX_OUTPUT_TOKENS=150000`, `MemoryHigh=2G`, `MemoryMax=3G` and `OOMPolicy=continue`.
 3. `daemon-reload`, restart the worker, and check that `/health` has a `session_seats` block.
 4. Re-certify: a worker with seats on is outside the current certificate (see the top of this page).
 
