@@ -274,6 +274,20 @@ class PortableCoreEngine:
                         os.environ.get("MAXIMALIST_MAX_OUTPUT_TOKENS"), 100_000, 250_000
                     ),
                 )
+            # Roster Trinity judges answered by a subscription CLI need that CLI registered; refuse to start
+            # rather than lose the judge on every fusion pass.
+            from .session_seats import is_session_provider
+
+            judges = [seat for seat in self.registry.trinity if is_session_provider(seat.provider)]
+            enabled = set(self.session_seats.provider_names) if self.session_seats is not None else set()
+            missing = [f"{seat.provider}::{seat.model}" for seat in judges if seat.provider not in enabled]
+            if missing:
+                raise ValueError(
+                    f"roster Trinity judges {missing} run on subscription CLIs that {SESSION_SEATS_ENV} does "
+                    f"not enable; add their CLIs (e.g. codex) to {SESSION_SEATS_ENV}"
+                )
+            if self.session_seats is not None:
+                self.session_seats.judges = tuple(f"{seat.provider}::{seat.model}" for seat in judges)
         if selected_fallback_config:
             self.providers.load_fallback_config(selected_fallback_config)
 

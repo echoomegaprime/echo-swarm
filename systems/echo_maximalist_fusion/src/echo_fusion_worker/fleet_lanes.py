@@ -34,7 +34,13 @@ from maximalist_reconstructed.config import ROLE_FAMILIES, SeatConfig, SeatRegis
 from maximalist_reconstructed.control import PricingRate
 from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest
 
-from .session_seats import is_session_provider, session_output_floor
+from .session_seats import (
+    SESSION_METERING,
+    TRINITY_JSON_INSTRUCTION,
+    is_session_provider,
+    session_judge_canary,
+    session_output_floor,
+)
 
 FLEET_PROVIDER = "fleet_gate"
 LANE_SEPARATOR = "::"
@@ -112,6 +118,9 @@ def trinity_output_floor(raw: str | None = None) -> int:
 _TRINITY_FLOOR_RULES: tuple[tuple[str, str, int], ...] = (
     (r"^anthropic-api$", r"opus", 4096),
     (r"^fireworks$", r"nemotron-3-ultra", 4096),
+    # Subscription-CLI judges (codex_session::gpt-6-astra): a CLI has no max-tokens flag, so the seat adapter fails
+    # a reply above the reserve instead of truncating it; they reserve the widest Trinity envelope.
+    (r"^(codex|claude|grok|gemini)_session$", r".", 4096),
 )
 
 
@@ -489,8 +498,7 @@ class FleetGateAdapter:
         if trinity and is_pool_lane(provider):
             prompt += "\n\nKeep the entire response under 900 words."
         if trinity:
-            prompt += ("\n\nReturn ONLY a JSON object with keys answer (string), confidence (0-1), "
-                       "supported_claims, weak_claims, unresolved (arrays of strings).")
+            prompt += TRINITY_JSON_INSTRUCTION
         body = await self.gate.invoke(
             "echo.llm.call",
             {"provider": provider, "model": model, "prompt": prompt,
@@ -551,6 +559,13 @@ def fleet_registry(roster: FleetRoster, seat_count: int = SEAT_COUNT) -> SeatReg
             break
 
     def seat(seat_id: str, lane: dict[str, Any], role: str, domains: tuple[str, ...]) -> SeatConfig:
+        if is_session_provider(str(lane.get("provider", ""))):
+            # A roster judge answered by a subscription CLI: its own provider, never routed through the gate.
+            return SeatConfig(
+                id=seat_id, provider=str(lane["provider"]), model=str(lane["model"]), role=role, domains=domains,
+                provider_family=lane["family"], independence_group=lane["family"], cost_class="free",
+                latency_class="slow", privacy_class="external", locality="remote",
+            )
         cost = float(lane["input_usd_per_million"]) + float(lane["output_usd_per_million"])
         return SeatConfig(
             id=seat_id, provider=FLEET_PROVIDER, model=lane["ref"], role=role, domains=domains,
@@ -585,8 +600,11 @@ class FleetProviderRegistry(ProviderRegistry):
     def prepare(self, request: ProviderRequest, **kwargs: Any) -> tuple[Any, ProviderRequest]:
         adapter, resolved = super().prepare(request, **kwargs)
         if is_session_provider(resolved.provider):
-            # The CLIs have no max-tokens flag; the seat reserves the session envelope instead.
+            # The CLIs have no max-tokens flag; the seat reserves the session envelope instead, a judge its
+            # Trinity envelope.
             floor = session_output_floor()
+            if resolved.phase == "trinity":
+                floor = max(floor, trinity_reserve(resolved.provider, str(resolved.model)))
             if floor > int(resolved.max_output_tokens):
                 resolved = replace(resolved, max_output_tokens=floor)
             return adapter, resolved
@@ -613,7 +631,7 @@ _TRINITY_MAX_OUTPUT_USD_PER_MILLION = 30.0
 
 
 _TINY = re.compile(r"(^|[^0-9.])(0\.\d+|1|1\.5|2|3)b(\b|[-_])", re.IGNORECASE)
-_FRONTIER = ((r"gpt-5|claude-(opus|sonnet|fable)|grok-[4-9]", 1000), (r"gemini-3", 800),
+_FRONTIER = ((r"gpt-[5-9]|claude-(opus|sonnet|fable)|grok-[4-9]", 1000), (r"gemini-3", 800),
              (r"(^|/)gpt-4(o|\.1)(?!-mini)", 500), (r"inkling|kimi-k2", 300))
 
 
@@ -666,8 +684,10 @@ def select_trinity_and_planner(lanes: list[dict[str, Any]],
     trinity = pinned[:3] + fill
     if len(trinity) < 3:
         raise ValueError("fleet roster cannot seat a three-family Trinity")
-    planner = next((lane for marker in _PLANNER_MODELS for lane in lanes if marker in lane["model"].lower()),
-                   None) or max(pool, key=lane_strength)
+    # The planner is always a gate lane: a subscription-CLI lane is only ever a pinned judge.
+    plannable = [lane for lane in lanes if not is_session_provider(str(lane.get("provider", "")))]
+    planner = next((lane for marker in _PLANNER_MODELS for lane in plannable if marker in lane["model"].lower()),
+                   None) or max((lane for lane in pool if lane in plannable), key=lane_strength)
     return [lane["ref"] for lane in trinity], planner["ref"]
 
 
@@ -859,7 +879,30 @@ async def build_roster(*, out: Path, concurrency: int, per_family: int, include_
                 "trinity_only": is_pool_lane(provider) or not seat_ok, "judge_verified": judge_verified,
                 "judge_error": judge_error}
 
-    results = await asyncio.gather(*(canary(lane) for lane in candidates))
+    # Subscription-CLI pins (codex_session::gpt-6-astra) are not catalog rows: their judge canary runs through the
+    # same CLI, binary, login and lockdown the worker's judge seat uses, never through the gate. Commander
+    # 2026-12-03: GPT judges use the Codex CLI's ChatGPT login, not metered OpenAI API credits.
+    session_pins = [ref for ref in pins if is_session_provider(ref.partition(LANE_SEPARATOR)[0])]
+
+    async def session_judge(ref: str) -> dict[str, Any]:
+        provider, _, model = ref.partition(LANE_SEPARATOR)
+        text, error, latency = await session_judge_canary(
+            provider, model, JUDGE_CANARY_PROMPT, trinity_reserve(provider, model),
+            working_directory=out.parent / "session-judge-canary")
+        if error is None:
+            verdict = _json_verdict(text or "")
+            if verdict is None:
+                error = "verdict is not a JSON object"
+            elif not str(verdict.get("answer", "")).strip():
+                error = "verdict JSON has no answer field"
+        return {"ref": ref, "provider": provider, "model": model, "family": model_family(provider, model),
+                "input_usd_per_million": 0.0, "output_usd_per_million": 0.0, "pricing_source": SESSION_METERING,
+                "catalog_health": None, "trinity_only": True, "context_window": None, "ok": error is None,
+                "latency_ms": latency, "canary_mode": "session_judge", "error": error,
+                "judge_verified": error is None, "judge_error": error}
+
+    results = await asyncio.gather(*(canary(lane) for lane in candidates),
+                                   *(session_judge(ref) for ref in session_pins))
     passing = sorted((item for item in results if item["ok"]), key=lambda item: (item["family"], item["latency_ms"]))
     kept: list[dict[str, Any]] = []
     for family in sorted({item["family"] for item in passing}):
