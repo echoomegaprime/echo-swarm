@@ -280,8 +280,9 @@ def test_runner_environment_is_an_allowlist_not_a_denylist(tmp_path: Path, monke
     assert not [name for name, value in child.items() if value == "must-not-leak"]
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in child  # another CLI's login is not this child's business
     assert child.get("LC_ALL") == "C.UTF-8" and "PATH" in child
-    assert set(child) <= {name for name in os.environ if name.upper() in session_seats.BASE_ENVIRONMENT
-                          or name.upper().startswith("LC_")}
+    # PWD: on Linux the CLI starts through `sh` (to set its OOM score), which exports the working directory.
+    assert set(child) - {"PWD"} <= {name for name in os.environ if name.upper() in session_seats.BASE_ENVIRONMENT
+                                    or name.upper().startswith("LC_")}
 
 
 def test_each_cli_runner_carries_only_its_own_login_variables(tmp_path: Path, monkeypatch) -> None:
@@ -341,12 +342,24 @@ def test_runner_makes_the_cli_the_oom_killers_first_choice(tmp_path: Path) -> No
     assert result.stdout.strip() == "500"
 
 
-def test_oom_score_helper_is_a_no_op_off_linux_and_for_a_gone_process(monkeypatch) -> None:
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="oom_score_adj is Linux-only")
+def test_the_cli_grandchildren_inherit_the_oom_score_from_the_first_instruction(tmp_path: Path) -> None:
+    code = ("import subprocess, sys; print(subprocess.run([sys.executable, '-c', "
+            "\"print(open('/proc/self/oom_score_adj').read().strip())\"], capture_output=True, "
+            "text=True).stdout.strip())")
+    assert _python(code, cwd=tmp_path).stdout.strip() == "500"
+
+
+def test_oom_wrapper_is_linux_only_and_keeps_the_argv_intact(monkeypatch) -> None:
+    argv = ["/opt/grok", "--prompt-file", "a b.txt", "$HOME;rm -rf /"]
     monkeypatch.setattr(session_seats.sys, "platform", "win32")
-    session_seats._raise_oom_score(1, 500)  # noqa: SLF001 - must not raise
+    assert session_seats._with_oom_score(argv, 500) == argv  # noqa: SLF001
     monkeypatch.setattr(session_seats.sys, "platform", "linux")
-    session_seats._raise_oom_score(2 ** 31 - 1, 500)  # noqa: SLF001 - no such pid: ignored
-    session_seats._raise_oom_score(1, None)  # noqa: SLF001 - disabled
+    assert session_seats._with_oom_score(argv, None) == argv  # noqa: SLF001
+    if Path("/bin/sh").exists():
+        wrapped = session_seats._with_oom_score(argv, 5000)  # noqa: SLF001 - clamped to 1000
+        assert wrapped[:2] == ["/bin/sh", "-c"] and "echo 1000 >" in wrapped[2] and 'exec "$@"' in wrapped[2]
+        assert wrapped[4:] == argv  # arguments travel as $@, never through the shell parser
 
 
 def test_runner_timeout_terminates_the_cli_and_raises_a_provider_error(tmp_path: Path) -> None:

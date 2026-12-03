@@ -239,7 +239,7 @@ class BoundedSessionRunner:
         if os.name == "nt" and Path(resolved).suffix.lower() in {".bat", ".cmd"}:
             command = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", resolved, *arguments]
         else:
-            command = [resolved, *arguments]
+            command = _with_oom_score([resolved, *arguments], self.oom_score_adj)
         options: dict[str, Any] = (
             {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
         )
@@ -259,7 +259,6 @@ class BoundedSessionRunner:
             raise ProviderError(
                 f"host session command could not start: {executable} ({type(exc).__name__})"
             ) from exc
-        _raise_oom_score(process.pid, self.oom_score_adj)
         try:
             stdout, stderr = await asyncio.wait_for(
                 self._exchange(process, input_text.encode("utf-8")),
@@ -281,14 +280,17 @@ class BoundedSessionRunner:
         )
 
 
-def _raise_oom_score(pid: int, value: int | None) -> None:
-    """Best effort: make a CLI child the OOM killer's first choice inside the worker's cgroup."""
-    if value is None or not sys.platform.startswith("linux"):
-        return
-    try:
-        Path(f"/proc/{pid}/oom_score_adj").write_text(str(max(-1000, min(1000, int(value)))), encoding="ascii")
-    except OSError:
-        pass  # the process already exited, or /proc is unavailable; the seat still runs
+def _with_oom_score(command: list[str], value: int | None) -> list[str]:
+    """Linux: start the CLI through ``sh`` that sets its own oom_score_adj, then ``exec``s the CLI.
+
+    The score is in place before the CLI's first instruction, so every process it forks inherits it
+    (writing it from the worker after the spawn races the CLI's own children). Raising needs no
+    privilege; if /proc refuses, the CLI still starts with the inherited score."""
+    if value is None or not sys.platform.startswith("linux") or not Path("/bin/sh").exists():
+        return command
+    score = max(-1000, min(1000, int(value)))
+    script = f'echo {score} > /proc/self/oom_score_adj 2>/dev/null; exec "$@"'
+    return ["/bin/sh", "-c", script, "session-cli", *command]
 
 
 # Built-in Grok tool ids (Grok 1.0.96 headless guide). A name another build does not know is ignored
