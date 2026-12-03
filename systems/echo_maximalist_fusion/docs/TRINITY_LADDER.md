@@ -1,0 +1,81 @@
+# Trinity judges: the pin ladder
+
+The Commander's standing order (2026-12-03) is that the three Trinity judges are always the
+three best models available.
+
+`MAXIMALIST_FLEET_TRINITY_PINS` is an ordered ladder of `provider::model` refs, strongest first.
+The roster seats the first three verified pins from distinct model families. A pin that is down
+drops out, and the next one moves up. When it recovers, it takes its seat back at the next roster
+build.
+
+## What went wrong
+
+On 2026-12-03 every frontier pin missed the daily roster. The Trinity fell back to nemotron,
+grok-4.20 and gemini-2.5-flash, and nothing reported it. None of the misses was about judging
+quality:
+
+| Pin | Why it missed | Fix |
+|---|---|---|
+| `xai::grok-4.6` | It explained the pump without writing the READY line the seat canary checks for. It judges well at Trinity size. | Pins now take a judge canary (below). |
+| `anthropic::claude-opus-5-5` | The FORGE Claude CLI pool fails with an OAuth org block (403). | Pin `anthropic-api::claude-opus-5-5`. The gate now drops `temperature` for it through `limits_json.omit_params` (build-tracker PR #76). |
+| `openai::gpt-6-astra` | Its catalog `auth_ref` `gate:openai::OPENAI_API_KEY` never resolved (401). After the fix: no API credits (429). | Catalog fixed. Credits are a billing decision. |
+
+## Judge canary
+
+Every pinned lane gets `JUDGE_CANARY_PROMPT`: a short fusion task answered in compact JSON. It runs
+inside the lane's Trinity reserve (`trinity_reserve`).
+
+The lane passes only when all of these hold:
+- the call succeeded;
+- the requested lane answered it;
+- `finish_reason` is not `length`;
+- the reported completion fits the reserve;
+- the text holds a JSON object with an `answer` field.
+
+What a pin's results mean:
+- **Fails the judge canary:** it never takes a Trinity seat, pinned or filled. It can still hold a
+  fleet seat if it passes the seat canary.
+- **Passes the judge canary only:** it is kept as `trinity_only`, with `canary_mode` set to
+  `judge_pin`.
+- **Priced above `MAXIMALIST_FLEET_SEAT_MAX_OUTPUT_USD_PER_MILLION` (default 20):** it is judge-only.
+  It skips the seat canary and never rotates into the 32 fleet seats. This covers Opus 5.5 at $25
+  per 1M output tokens and GPT-6 Astra at $30.
+
+## Opus Trinity reserve
+
+`_TRINITY_FLOOR_RULES` widens only Trinity calls: `anthropic-api` Opus reserves 4096 output tokens.
+- **Why it is needed:** Opus hit `finish=length` at 2048 on a 37K-token Trinity prompt, and a cut-off
+  verdict is invalid JSON. With an 8192 cap it stopped on its own at 1637.
+- **Why only Opus widens:** raising every judge to 4096 would reserve about 97K of the run's 100K
+  output budget.
+- Seat calls on these lanes keep the seat cap.
+
+## Never silent
+
+Both `build` and `reselect` record:
+- `trinity_pin_misses`;
+- `trinity_pin_miss_reasons`, a reason per missed pin;
+- `trinity_degraded`, which is true when the ladder's first three families are not all seated.
+
+When degraded, the run logs `WARNING Trinity degraded: ...` to the roster unit's journal.
+
+## Ladder in production (2026-12-03)
+
+```
+anthropic::claude-opus-5-5,anthropic-api::claude-opus-5-5,openai::gpt-6-astra,xai::grok-4.6,
+fireworks::accounts/fireworks/models/nemotron-3-ultra-nvfp4
+```
+
+- The Max-pool CLI lane comes first because it costs $0 when it works. The API lane is the same
+  family and backs it up.
+- Until OpenAI credits return, nemotron holds the third seat and the roster reports degraded.
+
+## Verify
+
+```bash
+python -m pytest -q systems/echo_maximalist_fusion/tests/test_fleet_lanes.py
+sudo systemctl start echo-maximalist-fleet-roster.service
+journalctl -u echo-maximalist-fleet-roster -n 20 | grep -i trinity
+python3 -c "import json; d=json.load(open('/var/lib/echo/maximalist-fleet/roster.json')); \
+print(d['trinity'], d['trinity_degraded'], d['trinity_pin_miss_reasons'])"
+```

@@ -476,3 +476,142 @@ def test_roster_lane_record_keeps_the_catalog_context_window() -> None:
     assert fleet_lanes.catalog_context_window({"context_window": "32768"}) == 32768
     assert fleet_lanes.catalog_context_window({"context_window": None}) is None
     assert fleet_lanes.catalog_context_window({}) is None
+
+
+# ---------------------------------------------------------------- Trinity = top 3 available judges (2026-12-03)
+OPUS_API = "anthropic-api::claude-opus-5-5"
+NEMOTRON = "fireworks::accounts/fireworks/models/nemotron-3-ultra-nvfp4"
+LADDER = f"anthropic::claude-opus-5-5,{OPUS_API},openai::gpt-6-astra,xai::grok-4.6,{NEMOTRON}"
+
+
+def test_opus_trinity_calls_reserve_4096_while_its_seat_calls_keep_the_seat_cap(monkeypatch) -> None:
+    """2026-12-03 judge probe: anthropic-api/claude-opus-5-5 hit finish=length at 2048 on a 37K-token Trinity
+    prompt and stopped on its own at 1637 with an 8192 cap. A cut-off verdict is invalid JSON (zero findings).
+    Raising every judge to 4096 would reserve ~97K of the run's 100K output budget, so only Opus widens."""
+    from echo_fusion_worker.fleet_lanes import (
+        FLEET_PROVIDER,
+        FleetProviderRegistry,
+        trinity_lane_floor,
+    )
+
+    class _Adapter:
+        name = FLEET_PROVIDER
+
+    monkeypatch.delenv("MAXIMALIST_FLEET_TRINITY_OUTPUT_TOKENS", raising=False)
+    monkeypatch.delenv("MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS", raising=False)
+    assert trinity_lane_floor("anthropic-api", "claude-opus-5-5") == 4096
+    assert trinity_lane_floor("xai", "grok-4.6") == 0
+    registry = FleetProviderRegistry()
+    registry.register(FLEET_PROVIDER, _Adapter())
+
+    def reserved(model: str, phase: str) -> int:
+        _, resolved = registry.prepare(ProviderRequest(model=model, provider=FLEET_PROVIDER, seat_id="trinity_a",
+                                                       role="planner", prompt="p", context={}, phase=phase,
+                                                       max_output_tokens=512))
+        return int(resolved.max_output_tokens)
+
+    assert reserved(OPUS_API, "trinity") == 4096
+    assert reserved(OPUS_API, "independent") == 512
+    assert reserved("xai::grok-4.6", "trinity") == 2048
+
+
+def test_judge_canary_requires_a_complete_json_verdict_inside_the_reserve() -> None:
+    from echo_fusion_worker.fleet_lanes import judge_canary_error
+    good = {"ok": True, "provider": "xai", "model": "grok-4.6", "finish_reason": "stop",
+            "usage": {"completion_tokens": 300},
+            "text": '```json\n{"answer": "keep the UPS", "confidence": 0.8, "unresolved": []}\n```'}
+    assert judge_canary_error(good, "xai", "grok-4.6", 2048) is None
+    assert "length" in judge_canary_error({**good, "finish_reason": "length"}, "xai", "grok-4.6", 2048)
+    assert "JSON" in judge_canary_error({**good, "text": "The plan is risky."}, "xai", "grok-4.6", 2048)
+    assert "answer" in judge_canary_error({**good, "text": '{"status": "READY"}'}, "xai", "grok-4.6", 2048)
+    assert "served by" in judge_canary_error({**good, "model": "grok-4.20"}, "xai", "grok-4.6", 2048)
+    assert "max_tokens" in judge_canary_error({**good, "usage": {"completion_tokens": 5000}}, "xai", "grok-4.6", 2048)
+    assert "429" in judge_canary_error({"ok": False, "error": "HTTP 429: no credits"}, "openai", "gpt-6-astra", 2048)
+
+
+def test_pins_that_failed_the_judge_canary_never_take_a_trinity_seat() -> None:
+    from echo_fusion_worker.fleet_lanes import select_trinity_and_planner
+    lanes = [{**_pin_lane("xai::grok-4.6", "xai"), "judge_verified": False},
+             _pin_lane("openai::gpt-6-astra", "openai"), _pin_lane("openai::gpt-4o", "openai"),
+             _pin_lane("together::meta-llama/Llama-3.3-70B-Instruct-Turbo", "meta"),
+             _pin_lane("together::Qwen/Qwen2.5-72B-Instruct-Turbo", "qwen")]
+    trinity, _ = select_trinity_and_planner(lanes, ["xai::grok-4.6", "openai::gpt-6-astra"])
+    assert trinity[0] == "openai::gpt-6-astra" and "xai::grok-4.6" not in trinity and len(trinity) == 3
+
+
+def _ladder_gate(monkeypatch, catalog: list[dict]) -> list[tuple]:
+    calls: list[tuple] = []
+
+    async def fake_invoke(self, capability, params, *, reason, timeout=None):
+        if capability == "echo.llm.list":
+            return {"models": catalog}
+        provider, model = params["provider"], params["model"]
+        judge = params["prompt"] == fleet_lanes.JUDGE_CANARY_PROMPT
+        calls.append((provider, model, judge, params["max_tokens"]))
+        if provider == "openai":
+            return {"ok": False, "provider": provider, "model": model,
+                    "error": "HTTP 429: You have no credits remaining (credit_balance_exhausted)"}
+        base = {"ok": True, "provider": provider, "model": model, "finish_reason": "stop",
+                "usage": {"completion_tokens": 200}}
+        if judge:
+            return {**base, "text": '{"answer": "keep the UPS and add a clean-shutdown hook", "confidence": 0.7}'}
+        if provider == "xai":  # grok-4.6 explains the pump but never writes READY
+            return {**base, "text": "A centrifugal pump moves water by converting rotational energy into flow."}
+        return {**base, "text": "READY\nA centrifugal pump moves water by converting rotational energy."}
+
+    monkeypatch.setattr(fleet_lanes._Gate, "invoke", fake_invoke)
+    monkeypatch.setattr(fleet_lanes, "_sovereign_key", lambda: "test-key")
+    monkeypatch.setenv("MAXIMALIST_FLEET_TRINITY_PINS", LADDER)
+    for name in ("MAXIMALIST_FLEET_EXCLUDE_PROVIDERS", "MAXIMALIST_FLEET_TRINITY_OUTPUT_TOKENS",
+                 "MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS", "MAXIMALIST_FLEET_TRINITY_MIN_CONTEXT"):
+        monkeypatch.delenv(name, raising=False)
+    return calls
+
+
+def test_roster_verifies_pinned_judges_with_a_judge_canary_and_flags_a_degraded_trinity(monkeypatch, tmp_path) -> None:
+    """2026-12-03: every frontier pin missed the daily roster and the Trinity fell back to nemotron, grok-4.20 and
+    gemini-2.5-flash with no flag. Grok 4.6 judges well at Trinity size but ignores the seat canary's READY line;
+    GPT-6 Astra had no API credits; Opus 5.5 answers only through anthropic-api (the FORGE CLI pool 403s)."""
+    catalog = [{"provider": p, "model_id": m, "health_status": h, "is_active": True, "call_kind": "openai_compat"}
+               for p, m, h in (("anthropic-api", "claude-opus-5-5", "down"), ("openai", "gpt-6-astra", "down"),
+                               ("xai", "grok-4.6", "ok"), ("fireworks", NEMOTRON.split("::", 1)[1], "ok"),
+                               ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "ok"),
+                               ("together", "Qwen/Qwen2.5-72B-Instruct-Turbo", "ok"))]
+    calls = _ladder_gate(monkeypatch, catalog)
+    document = asyncio.run(fleet_lanes.build_roster(out=tmp_path / "roster.json", concurrency=4, per_family=4,
+                                                     include_degraded=3, max_input_usd_per_million=20.0))
+    lanes = {lane["ref"]: lane for lane in document["lanes"]}
+    assert document["trinity"] == [OPUS_API, "xai::grok-4.6", NEMOTRON]
+    assert lanes[OPUS_API]["trinity_only"] is True          # premium judge: never rotated into fleet seats
+    assert lanes["xai::grok-4.6"]["trinity_only"] is True   # judge-verified, failed only the seat canary
+    assert lanes[NEMOTRON]["trinity_only"] is False         # passed both canaries
+    assert all(lane["judge_verified"] for ref, lane in lanes.items() if ref in document["trinity"])
+    assert "openai::gpt-6-astra" not in lanes
+    assert document["trinity_degraded"] is True
+    assert "429" in document["trinity_pin_miss_reasons"]["openai::gpt-6-astra"]
+    assert "anthropic::claude-opus-5-5" in document["trinity_pin_miss_reasons"]
+    judge_caps = {(provider, model): cap for provider, model, judge, cap in calls if judge}
+    assert judge_caps[("anthropic-api", "claude-opus-5-5")] == 4096
+    assert judge_caps[("xai", "grok-4.6")] == 2048
+    assert not any(judge for provider, _, judge, _ in calls if provider == "together")
+    assert not any(provider == "anthropic-api" and not judge for provider, _, judge, _ in calls)
+    saved = json.loads((tmp_path / "roster.json").read_text(encoding="utf-8"))
+    assert saved["trinity_degraded"] is True and saved["trinity"] == document["trinity"]
+
+
+def test_a_full_frontier_ladder_is_not_degraded_and_reselect_keeps_the_flags(monkeypatch, tmp_path) -> None:
+    catalog = [{"provider": p, "model_id": m, "health_status": "ok", "is_active": True, "call_kind": "openai_compat"}
+               for p, m in (("anthropic-api", "claude-opus-5-5"), ("xai", "grok-4.6"),
+                            ("fireworks", NEMOTRON.split("::", 1)[1]),
+                            ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"))]
+    _ladder_gate(monkeypatch, catalog)
+    monkeypatch.setenv("MAXIMALIST_FLEET_TRINITY_PINS", f"{OPUS_API},xai::grok-4.6,{NEMOTRON}")
+    out = tmp_path / "roster.json"
+    document = asyncio.run(fleet_lanes.build_roster(out=out, concurrency=4, per_family=4, include_degraded=3,
+                                                     max_input_usd_per_million=20.0))
+    assert document["trinity"] == [OPUS_API, "xai::grok-4.6", NEMOTRON] and document["trinity_degraded"] is False
+    monkeypatch.setenv("MAXIMALIST_FLEET_TRINITY_PINS", LADDER)
+    reselected = fleet_lanes.reselect_roster(out)
+    assert reselected["trinity"] == [OPUS_API, "xai::grok-4.6", NEMOTRON]
+    assert reselected["trinity_degraded"] is True
+    assert set(reselected["trinity_pin_miss_reasons"]) == {"anthropic::claude-opus-5-5", "openai::gpt-6-astra"}
