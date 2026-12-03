@@ -75,6 +75,13 @@ OUTPUT_FLOOR_ENV = "MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS"
 # core reserves and accounts for the enlarged cap, so the budget ledger stays exact.
 _OUTPUT_FLOOR_RULES: tuple[tuple[str, str, str], ...] = (
     (r"^openai$", r"^gpt-6", "2048"),
+    # Reasoning seat lanes that spent the whole 512-token seat cap thinking and returned no text
+    # (2026-12-03 recert journeys: deepseek-v4-pro 9/9 and minimax-m3 3/3 empty calls at exactly 512
+    # completion tokens; nemotron-3-ultra 3 in the canary; qwen3p8-max / gpt-oss-120b in the 2026-09-24
+    # quarantine). At 2048 they answer with < 700 completion tokens.
+    (r"^deepseek$", r"deepseek-v4-pro|deepseek-reasoner", "2048"),
+    (r"^(fireworks|together)$", r"minimax-m3", "2048"),
+    (r"^fireworks$", r"nemotron-3-ultra|qwen3p8-max|gpt-oss", "2048"),
     # The Claude Code CLI has no max-tokens flag, so pool lanes reserve the maximum envelope.
     (r"^anthropic$", r".", "4096"),
 )
