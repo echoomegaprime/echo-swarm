@@ -120,6 +120,40 @@ def lane_call_controls(provider: str, model: str) -> dict[str, str]:
     return {}
 
 
+TRINITY_MIN_CONTEXT_ENV = "MAXIMALIST_FLEET_TRINITY_MIN_CONTEXT"
+DEFAULT_TRINITY_MIN_CONTEXT = 65536
+
+
+def trinity_min_context(raw: str | None = None) -> int:
+    """Smallest known context window (tokens) a non-pinned Trinity judge may have.
+
+    Trinity prompts carry the ranked findings, contradictions, dissent and the previous candidate and
+    grow each fusion pass (~20K-25K tokens in run_9a46c6d0, plus the 2048-token output floor). A 24K
+    Workers AI lane answered pass 1 and returned HTTP 413 on passes 2 and 3. Lanes without a catalog
+    window are not excluded; the catalog can overstate a window (it lists that lane at 32768), so the
+    floor sits well above the observed prompt size.
+    """
+    value = os.environ.get(TRINITY_MIN_CONTEXT_ENV, str(DEFAULT_TRINITY_MIN_CONTEXT)) if raw is None else raw
+    try:
+        return max(int(value), 0)
+    except ValueError:
+        return DEFAULT_TRINITY_MIN_CONTEXT
+
+
+def catalog_context_window(row: dict[str, Any]) -> int | None:
+    """The gate catalog's context_window for a lane, or None when the catalog has none."""
+    try:
+        value = int(row.get("context_window") or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def fits_trinity_window(lane: dict[str, Any], floor: int | None = None) -> bool:
+    window = catalog_context_window(lane)
+    return window is None or window >= (trinity_min_context() if floor is None else floor)
+
+
 def trinity_pins(raw: str | None = None) -> list[str]:
     """Commander-pinned Trinity lanes (``provider::model`` refs, comma separated), in seat order."""
     value = os.environ.get(TRINITY_PINS_ENV, "") if raw is None else raw
@@ -533,8 +567,9 @@ def select_trinity_and_planner(lanes: list[dict[str, Any]],
     pool = [lane for lane in lanes
             if not (lane.get("pricing_source", "").startswith("published")
                     and float(lane["output_usd_per_million"]) > _TRINITY_MAX_OUTPUT_USD_PER_MILLION)]
+    floor = trinity_min_context()
     best_by_family: dict[str, dict[str, Any]] = {}
-    for lane in pool:
+    for lane in (lane for lane in pool if fits_trinity_window(lane, floor)):
         current = best_by_family.get(lane["family"])
         if current is None or (lane_strength(lane), -int(lane.get("latency_ms", 0))) > (
                 lane_strength(current), -int(current.get("latency_ms", 0))):
@@ -601,6 +636,15 @@ def is_seatable_lane(lane: dict[str, Any]) -> bool:
             and not _NON_CHAT.search(model_id) and not _ROUTER_ALIAS.search(model_id))
 
 
+ROSTER_LANE_FIELDS = ("ref", "provider", "model", "family", "input_usd_per_million", "output_usd_per_million",
+                      "pricing_source", "latency_ms", "canary_mode", "trinity_only", "context_window")
+
+
+def roster_lane_record(item: dict[str, Any]) -> dict[str, Any]:
+    """The persisted roster entry for one passing canary result."""
+    return {key: item.get(key) for key in ROSTER_LANE_FIELDS}
+
+
 async def build_roster(*, out: Path, concurrency: int, per_family: int, include_degraded: int,
                        max_input_usd_per_million: float) -> dict[str, Any]:
     gate = _Gate(timeout=90.0)
@@ -629,7 +673,8 @@ async def build_roster(*, out: Path, concurrency: int, per_family: int, include_
         record = {"ref": lane_ref(provider, model), "provider": provider, "model": model,
                   "family": model_family(provider, model), "input_usd_per_million": rate_in,
                   "output_usd_per_million": rate_out, "pricing_source": source,
-                  "catalog_health": lane.get("health_status"), "trinity_only": is_pool_lane(provider)}
+                  "catalog_health": lane.get("health_status"), "trinity_only": is_pool_lane(provider),
+                  "context_window": catalog_context_window(lane)}
         if rate_in > max_input_usd_per_million:
             return {**record, "ok": False, "error": "input price above roster ceiling"}
         async def probe(prompt: str) -> tuple[bool, int, str | None]:
@@ -682,10 +727,7 @@ async def build_roster(*, out: Path, concurrency: int, per_family: int, include_
         "schema": ROSTER_SCHEMA, "generated_at": time.time(),
         "generated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "profile": "MAXIMALIST_RECONSTRUCTED", "historical_parity": False,
-        "lanes": [{key: item[key] for key in ("ref", "provider", "model", "family", "input_usd_per_million",
-                                              "output_usd_per_million", "pricing_source", "latency_ms", "canary_mode",
-                                              "trinity_only")}
-                  for item in kept],
+        "lanes": [roster_lane_record(item) for item in kept],
         "trinity": trinity, "planner": planner,
         "canary": {"candidates": len(candidates), "passed": len(passing),
                    "failures": [{"ref": item["ref"], "error": item["error"]} for item in results if not item["ok"]]},
