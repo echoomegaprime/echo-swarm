@@ -73,6 +73,7 @@ def test_anvil_runtime_has_40_seats_and_separate_trinity(tmp_path: Path) -> None
         "seat_distinct_models": 3,
         "seat_model_families": 1,
         "fleet_roster_age_hours": None,
+        "trinity_backups": [],
         "trinity_separate": True,
         "routing_policy": "full_40",
         "routing_max_seats": 40,

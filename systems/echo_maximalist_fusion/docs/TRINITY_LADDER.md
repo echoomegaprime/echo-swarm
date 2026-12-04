@@ -111,6 +111,36 @@ Both `build` and `reselect` record:
 
 When degraded, the run logs `WARNING Trinity degraded: ...` to the roster unit's journal.
 
+## Backup judges and verdict checks
+
+The ladder used to act only at the daily roster build. During a run, a judge that failed or returned a verdict
+the core could not parse simply dropped out of the fusion (echo-swarm#27). A ChatGPT usage limit, for example,
+silently cost the GPT judge.
+
+- **Verdict check.** Every Trinity reply is checked with `trinity_verdict_error`, which mirrors the core's parser
+  (`FusionEngine._parse_candidate_mapping`, core 0.5.3): strip a code fence, then parse the JSON, else the
+  outermost `{...}` slice. The value must be an object with a non-empty `answer`. A gate reply with
+  `finish_reason` `length` or `max_tokens` is rejected too, even when its text parses. A rejected reply is a
+  failed call, which the run ledger counts in `calls_failed`, never a silently missing view.
+- **Backups.** `FleetRoster.judge_backups()` lists the lanes that passed the judge canary but are not seated, in
+  ladder order. In production that is Nemotron 3 Ultra. When a judge's own attempts fail, the core tries its
+  backups in order:
+  - a backup from the same family first;
+  - then families not already seated;
+  - then the rest.
+
+  Each switch is recorded in the result's `provenance.fallback_events` (`from_model`, `to_model`, failure type).
+  The worker's journal gets `WARNING Trinity judge ...: <reason>; trying its backup judge`.
+- **Scope.** Only Trinity calls fail over. A failed subscription-CLI seat still stays failed. Gate seats keep
+  their behavior, and a long seat answer is still salvaged by the core.
+- **Health.** `/health` lists `trinity_backups`.
+- **Limits:**
+  - Two judges that fail in one pass can fall back to the same backup. Their views then come from one model.
+  - With no backup left, the view is still missing. The run is no longer silent about it, though:
+    `calls_failed` is above 0, so the recert observer, which requires 0 failed calls, fails it.
+  - Recording `finish_reason` on every ledger call and flagging seat cut-offs (#27 items 1 and 4) need a core
+    change.
+
 ## Ladder in production (2026-12-03)
 
 ```

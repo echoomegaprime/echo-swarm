@@ -310,6 +310,9 @@ class PortableCoreEngine:
             "fleet_roster_age_hours": (
                 round(self.fleet_roster.age_seconds() / 3600, 2) if self.fleet_roster else None
             ),
+            "trinity_backups": (
+                [lane["ref"] for lane in self.fleet_roster.judge_backups()] if self.fleet_roster else []
+            ),
             "trinity_separate": True,
             "routing_policy": self.routing_policy,
             "routing_max_seats": self.routing_max_seats,
