@@ -1162,7 +1162,8 @@ function seatSystem(
   const def = MODELS[id];
   const modelName = chosenModel(id, picks);
   const others = seats.filter((s) => s !== id).map((s) => MODELS[s].name);
-  const pluginLines = withPlugins
+  // A CLI session seat answers in one shot and cannot call the plugin bus; never promise it tools.
+  const pluginLines = withPlugins && !isSessionSeat(id)
     ? `You have the host plugin bus: ${PLUGINS.map((p) => p.name).join(", ")}. Use call_peer when another lab is stronger on a sub-question. Use pin_insight for durable findings. Use make_image when a still would help.`
     : "You do not have plugins on this turn. Answer directly.";
   return [
@@ -1349,7 +1350,8 @@ async function runBuildHeavy(
   const mergeUser = [
     "BUILD HEAVY — MERGE. You are the lead. Same job as Grok Build: produce the shippable result.",
     "Merge the best of each implementer. Address blockers. Output final files and a verify checklist.",
-    "Use call_peer only if a hole remains that another live seat must fill.",
+    // A CLI session host answers in one shot and has no plugin bus.
+    ...(isSessionSeat(host) ? [] : ["Use call_peer only if a hole remains that another live seat must fill."]),
     `Brief:\n${prompt}`,
     `Spec:\n${specDigest}`,
     `Implementations:\n${implDigest}`,
@@ -1565,6 +1567,13 @@ export async function runSwarm(
         return { ok: false, error: `${MODELS[host].name} must be connected to conduct.` };
       }
       fire(ctx, { type: "phase", phase: "conductor", seats: [host] });
+      const sessionHost = isSessionSeat(host);
+      if (sessionHost) {
+        fire(ctx, {
+          type: "notice",
+          content: `${MODELS[host].name} runs on its CLI login and cannot summon peers; it answers the brief directly.`,
+        });
+      }
       const hostTurn = await speak(ctx, host, async () => {
         return completeWithTools(
           host,
@@ -1575,7 +1584,9 @@ export async function runSwarm(
             ...historyToChat(input.history, host),
             {
               role: "user",
-              content: `You are conductor. Summon peers with call_peer when useful. Brief:\n${prompt}`,
+              content: sessionHost
+                ? `You are conductor. Peers cannot be summoned on this turn; answer the brief directly. Brief:\n${prompt}`
+                : `You are conductor. Summon peers with call_peer when useful. Brief:\n${prompt}`,
             },
           ],
           ctx,
