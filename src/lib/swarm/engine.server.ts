@@ -28,6 +28,7 @@ import type {
   ToolTrace,
 } from "./types";
 import { allowsServerRemoteCredentials, PUBLIC_API_EDITION } from "./edition";
+import { isSessionSeat, sessionComplete, sessionSeatIds } from "./session-council.server";
 
 const MAX_TOKENS = 700;
 const FETCH_MS = 50_000;
@@ -109,6 +110,7 @@ export function providerStatus() {
     forge: Boolean(forgeEnv().url),
     temper: Boolean(temperEnv().url),
     env,
+    session: [...sessionSeatIds()],
   };
 }
 
@@ -122,7 +124,8 @@ interface Resolved {
   key: string;
   url: string;
   model: string;
-  kind: ModelDef["kind"];
+  /** "session": answered by a CLI OAuth login through the fusion worker (session-council.server). */
+  kind: ModelDef["kind"] | "session";
   auth: AuthMode;
   via?: "github";
   extraHeaders?: Record<string, string>;
@@ -137,6 +140,11 @@ export function resolveSeat(
   const def = MODELS[id];
   if (!def) return undefined;
   const model = chosenModel(id, picks, keys);
+
+  // Private edition: seats named in SWARM_SESSION_SEATS answer on CLI OAuth logins, never metered APIs.
+  if (isSessionSeat(id)) {
+    return { id, def, key: "", url: "", model, kind: "session", auth: "oauth" };
+  }
 
   if (id === "qwen") {
     const env = forgeEnv();
@@ -779,6 +787,18 @@ async function completeOnce(opts: {
   const seat = resolveSeat(opts.id, opts.keys, opts.auth, opts.picks);
   if (!seat) {
     return { ok: false, error: `${MODELS[opts.id].name} is not connected.` };
+  }
+  if (seat.kind === "session") {
+    const reply = await sessionComplete({
+      id: opts.id,
+      model: seat.model,
+      system: opts.system,
+      messages: opts.messages,
+      maxTokens: opts.maxTokens,
+    });
+    if (!reply.ok) return reply;
+    opts.onDelta?.(reply.text);
+    return { ok: true, text: reply.text, toolCalls: [] };
   }
   if (seat.kind === "anthropic") {
     return completeAnthropic({
