@@ -1,0 +1,13 @@
+{
+  "name": "echo-swarm",
+  "version": "1.5.0",
+  "description": "Echo Swarm for Claude: convene the live multi-LLM council, run Maximalist Fusion (40 seats + a top-3 Trinity of Opus 5.5, GPT-6 Astra and Grok 4.6), query the recovered Swarm Brain, and verify the signed release certificate. Connects to the swarm-app MCP server over OAuth.",
+  "author": {
+    "name": "ECHO OMEGA PRIME",
+    "url": "https://github.com/echoomegaprime"
+  },
+  "homepage": "https://swarm-app.echo-op.com",
+  "repository": "https://github.com/echoomegaprime/echo-swarm",
+  "license": "Proprietary",
+  "keywords": ["echo", "swarm", "fusion", "multi-llm", "trinity", "mcp", "certificate"]
+}

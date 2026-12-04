@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "echo-swarm",
+  "description": "Echo Swarm plugin for Claude Code: multi-LLM council, Maximalist Fusion, Swarm Brain and the signed release certificate.",
+  "owner": {
+    "name": "ECHO OMEGA PRIME",
+    "url": "https://github.com/echoomegaprime"
+  },
+  "plugins": [
+    {
+      "name": "echo-swarm",
+      "source": "./plugins/echo-swarm",
+      "description": "Convene the live multi-LLM council, run Maximalist Fusion with a top-3 Trinity, query the Swarm Brain, and verify the signed release certificate. OAuth to swarm-app.echo-op.com."
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "echo-swarm": {
+      "type": "streamable-http",
+      "url": "https://swarm-app.echo-op.com/api/plugin/mcp",
+      "headers": {
+        "x-echo-agent": "chatgpt"
+      },
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {
+              "mode": "dcr"
+            },
+            "baseScopes": ["swarm.read", "swarm.write"]
+          }
+        }
+      }
+    }
+  }
+}
