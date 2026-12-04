@@ -292,13 +292,13 @@ class PortableCoreEngine:
             self.providers.load_fallback_config(selected_fallback_config)
 
     async def session_complete(self, *, cli: str, model: str, system: str, messages: list[dict[str, Any]],
-                               max_output_tokens: int) -> dict[str, Any]:
+                               max_output_tokens: int, is_cancelled: Any = None) -> dict[str, Any]:
         """A swarm-council reply through this worker's subscription-CLI seats (see SessionSeatPlan)."""
         if self.session_seats is None:
             raise LookupError("subscription-CLI session seats are not enabled on this worker")
         return await self.session_seats.council_complete(
             self.providers, cli=cli, model=model, system=system, messages=messages,
-            max_output_tokens=max_output_tokens,
+            max_output_tokens=max_output_tokens, is_cancelled=is_cancelled,
         )
 
     @property

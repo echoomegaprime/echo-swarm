@@ -80,12 +80,63 @@ def test_council_call_runs_the_seat_cli_with_the_whole_conversation(tmp_path: Pa
     assert "Return ONLY a JSON object" not in sent
 
 
-def test_council_call_refuses_models_the_worker_does_not_seat(tmp_path: Path) -> None:
-    plan, providers = _plan(tmp_path, FakeRunner(SessionCommandResult(0, CODEX_REPLY, "")))
-    with pytest.raises(ValueError, match="gpt-6.2-sol"):
-        asyncio.run(plan.council_complete(providers, cli="codex", model="gpt-4o", system="", messages=MESSAGES,
-                                          max_output_tokens=512))
+def test_council_call_falls_back_to_a_seat_model_for_an_unseated_pick(tmp_path: Path) -> None:
+    runner = FakeRunner(SessionCommandResult(0, CODEX_REPLY, ""))
+    plan, providers = _plan(tmp_path, runner)
+    result = asyncio.run(plan.council_complete(providers, cli="codex", model="gpt-4o", system="",
+                                               messages=MESSAGES, max_output_tokens=512))
+    assert result["ok"] is True and result["model"] == "gpt-6.2-sol"
+    assert result["model_fallback"] is True and result["requested_model"] == "gpt-4o"
+    argv = runner.calls[0]["arguments"]
+    assert ("--model", "gpt-6.2-sol") in {(argv[i], argv[i + 1]) for i in range(len(argv) - 1)}
     assert plan.council_models("grok") == ("grok-4.7", "grok-4.7-build-fast")
+
+
+def test_council_length_is_a_hint_not_the_run_seat_word_cap(tmp_path: Path) -> None:
+    long_reply = "\n".join(json.dumps(event) for event in (
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Full implementation."}},
+        {"type": "turn.completed", "usage": {"input_tokens": 900, "output_tokens": 5000}}))
+    runner = FakeRunner(SessionCommandResult(0, long_reply, ""))
+    plan, providers = _plan(tmp_path, runner)
+    result = asyncio.run(plan.council_complete(providers, cli="codex", model="gpt-6.2-sol", system="s",
+                                               messages=MESSAGES, max_output_tokens=900))
+    # 5,000 reported tokens (a reasoning-heavy turn) still answers: the guard is the council envelope.
+    assert result["ok"] is True, result
+    sent = runner.calls[0]["input_text"]
+    assert "Keep the entire response under" not in sent
+    assert "Aim for under 675 words." in sent
+
+
+def test_council_queue_is_bounded_and_starts_no_cli_when_busy(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(session_seats, "COUNCIL_QUEUE_SECONDS", 0.05)
+    runner = FakeRunner(SessionCommandResult(0, CODEX_REPLY, ""))
+    plan, providers = _plan(tmp_path, runner)
+
+    async def go() -> dict:
+        gate = plan.council_gates.setdefault("codex", asyncio.Semaphore(session_seats.COUNCIL_CONCURRENCY_PER_CLI))
+        await gate.acquire()
+        try:
+            return await plan.council_complete(providers, cli="codex", model="gpt-6.2-sol", system="",
+                                               messages=MESSAGES, max_output_tokens=512)
+        finally:
+            gate.release()
+
+    result = asyncio.run(go())
+    assert result["ok"] is False and "busy" in result["error"]
+    assert runner.calls == []
+
+
+def test_council_call_starts_no_cli_after_the_caller_went_away(tmp_path: Path) -> None:
+    runner = FakeRunner(SessionCommandResult(0, CODEX_REPLY, ""))
+    plan, providers = _plan(tmp_path, runner)
+
+    async def gone() -> bool:
+        return True
+
+    result = asyncio.run(plan.council_complete(providers, cli="codex", model="gpt-6.2-sol", system="",
+                                               messages=MESSAGES, max_output_tokens=512, is_cancelled=gone))
+    assert result["ok"] is False and "went away" in result["error"]
+    assert runner.calls == []
 
 
 def test_council_call_refuses_a_cli_the_worker_does_not_enable(tmp_path: Path) -> None:
@@ -152,8 +203,11 @@ def test_session_complete_endpoint_returns_the_seat_result() -> None:
     engine = _CouncilEngine({"ok": True, "text": "hi", "cli": "codex", "model": "gpt-6.2-sol"})
     response = _post(engine, BODY)
     assert response.status_code == 200 and response.json()["text"] == "hi"
-    assert engine.calls == [{"cli": "codex", "model": "gpt-6.2-sol", "system": "s", "messages": MESSAGES,
-                             "max_output_tokens": 900}]
+    call = dict(engine.calls[0])
+    # The endpoint hands the engine a disconnect check so a queued call never starts an abandoned CLI.
+    assert callable(call.pop("is_cancelled"))
+    assert call == {"cli": "codex", "model": "gpt-6.2-sol", "system": "s", "messages": MESSAGES,
+                    "max_output_tokens": 900}
 
 
 @pytest.mark.parametrize(("outcome", "status"), [(LookupError("gemini is not enabled"), 404),

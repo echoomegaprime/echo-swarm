@@ -38,6 +38,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar
 
 from maximalist_reconstructed import CostTable, ProviderRegistry
@@ -551,8 +552,13 @@ class SessionSeatAdapter:
 
     async def complete(self, request: ProviderRequest) -> ProviderCompletion:
         cap = int(request.max_output_tokens)
-        prompt = request.prompt + (TRINITY_JSON_INSTRUCTION if request.phase == "trinity" else "")
-        prompt = f"{prompt}\n\nKeep the entire response under {max(120, cap // 4)} words."
+        if request.phase == COUNCIL_PHASE:
+            # A council turn sets its own length (a build-heavy implementer writes whole files).
+            hint = request.context.get("length_hint_words") if isinstance(request.context, dict) else None
+            prompt = request.prompt + (f"\n\nAim for under {int(hint)} words." if hint else "")
+        else:
+            prompt = request.prompt + (TRINITY_JSON_INSTRUCTION if request.phase == "trinity" else "")
+            prompt = f"{prompt}\n\nKeep the entire response under {max(120, cap // 4)} words."
         try:
             completion = await self.inner.complete(replace(request, prompt=prompt))
         except ProviderError:
@@ -639,6 +645,14 @@ COUNCIL_PHASE = "council"
 COUNCIL_MAX_MESSAGES = 64
 COUNCIL_MAX_PROMPT_CHARS = 200_000
 COUNCIL_MAX_OUTPUT_TOKENS = 8192
+# A council caller names a length (64-8192 tokens); the CLI gets it as a word hint, and the seat fails only
+# above this envelope. A council call has no run budget to protect, and Codex may count reasoning tokens.
+COUNCIL_OUTPUT_ENVELOPE = 32_768
+# One council call per CLI at a time, beside the run's own seats: with Gemini off that keeps the worst case at
+# 2 CLIs x (2 run + 1 council) processes, inside the 3 CLIs x 2 that deploy/session-seats.conf sizes memory for.
+# A caller waits at most COUNCIL_QUEUE_SECONDS for its turn (well under the app's 480 s), then gets "busy".
+COUNCIL_CONCURRENCY_PER_CLI = 1
+COUNCIL_QUEUE_SECONDS = 90.0
 _COUNCIL_ROLES = {"user": "USER", "assistant": "ASSISTANT"}
 
 
@@ -843,36 +857,57 @@ class SessionSeatPlan:
         return tuple(dict.fromkeys((*self.models.get(cli, ()), *judged)))
 
     async def council_complete(self, providers: ProviderRegistry, *, cli: str, model: str, system: str,
-                               messages: list[dict[str, Any]], max_output_tokens: int) -> dict[str, Any]:
+                               messages: list[dict[str, Any]], max_output_tokens: int,
+                               is_cancelled: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
         """One swarm-council reply through a registered session CLI (same binary, login and lockdown as seats).
 
-        Raises LookupError for a CLI this worker does not enable and ValueError for a model it does not seat
-        or a malformed conversation. A CLI failure (usage limit, timeout, overrun) is returned as ok=False."""
+        Raises LookupError for a CLI this worker does not enable and ValueError/TypeError for a malformed
+        conversation. A model the CLI does not seat answers as its first seat model (``model_fallback``).
+        A CLI failure (usage limit, timeout, overrun), a full queue, or a caller that went away while queued
+        is returned as ok=False; the last two start no CLI."""
         cli = str(cli).strip().lower()
         if cli not in self.clis:
             raise LookupError(f"{cli!r} is not an enabled session CLI on this worker; enabled: {list(self.clis)}")
         allowed = self.council_models(cli)
-        if model not in allowed:
-            raise ValueError(f"{cli} council seats answer only {list(allowed)}; got {model!r}")
+        if not allowed:
+            raise LookupError(f"{cli} has no seat models on this worker")
+        requested = str(model)
+        model = requested if requested in allowed else allowed[0]
         prompt = council_transcript(system, messages)
         name = session_provider_name(cli)
         adapter = providers.adapter_for(name)
         if adapter is None:
             raise LookupError(f"{name} is not registered on this worker")
-        cap = _bounded_int(max_output_tokens, 2048, 64, COUNCIL_MAX_OUTPUT_TOKENS)
+        wanted = _bounded_int(max_output_tokens, 2048, 64, COUNCIL_MAX_OUTPUT_TOKENS)
         request = ProviderRequest(provider=name, seat_id="council", model=model, role="council", prompt=prompt,
-                                  context={}, phase=COUNCIL_PHASE, max_output_tokens=cap)
-        gate = self.council_gates.setdefault(cli, asyncio.Semaphore(self.concurrency))
+                                  context={"length_hint_words": max(150, wanted * 3 // 4)}, phase=COUNCIL_PHASE,
+                                  max_output_tokens=COUNCIL_OUTPUT_ENVELOPE)
+        base: dict[str, Any] = {"cli": cli, "model": model, "provider": name, "metering": SESSION_METERING}
+        if model != requested:
+            base.update(requested_model=requested, model_fallback=True)
+        gate = self.council_gates.setdefault(cli, asyncio.Semaphore(COUNCIL_CONCURRENCY_PER_CLI))
         started = time.monotonic()
-        async with gate:
+
+        def elapsed() -> int:
+            return int((time.monotonic() - started) * 1000)
+
+        try:
+            await asyncio.wait_for(gate.acquire(), timeout=COUNCIL_QUEUE_SECONDS)
+        except TimeoutError:
+            return {**base, "ok": False, "error": f"the {cli} council seat is busy; try again shortly",
+                    "latency_ms": elapsed()}
+        try:
+            if is_cancelled is not None and await is_cancelled():
+                return {**base, "ok": False, "error": "the caller went away before the CLI started",
+                        "latency_ms": elapsed()}
             try:
                 completion = await adapter.complete(request)
             except ProviderError as exc:
-                return {"ok": False, "cli": cli, "model": model, "provider": name, "error": str(exc)[:400],
-                        "latency_ms": int((time.monotonic() - started) * 1000), "metering": SESSION_METERING}
-        return {"ok": True, "cli": cli, "model": model, "provider": name, "text": completion.text,
-                "output_tokens": completion.output_tokens, "latency_ms": int((time.monotonic() - started) * 1000),
-                "metering": SESSION_METERING}
+                return {**base, "ok": False, "error": str(exc)[:400], "latency_ms": elapsed()}
+        finally:
+            gate.release()
+        return {**base, "ok": True, "text": completion.text, "output_tokens": completion.output_tokens,
+                "latency_ms": elapsed()}
 
     def runner_for(self, cli: str) -> BoundedSessionRunner:
         """One runner per CLI: each child sees only its own login variables, never another CLI's."""

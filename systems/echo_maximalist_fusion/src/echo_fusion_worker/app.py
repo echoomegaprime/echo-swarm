@@ -19,7 +19,7 @@ import sys
 from typing import Any
 
 from echo_fusion.schemas import Budget, RunState
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -313,18 +313,20 @@ def create_app(
         )
 
     @app.post("/session/complete")
-    async def session_complete(req: SessionCompleteRequest) -> dict:
+    async def session_complete(req: SessionCompleteRequest, http_request: Request) -> dict:
         """Council seats on subscription CLIs: same binary, login and lockdown as the run's session seats.
 
-        404 when this worker has no session seats or does not enable that CLI; 400 for a model it does not
-        seat or a malformed conversation. A CLI failure is a 200 with ok=false, so the council skips one seat.
+        404 when this worker has no session seats or does not enable that CLI; 400 for a malformed
+        conversation. An unseated model answers as the CLI's first seat model (model_fallback). A CLI failure,
+        a busy seat, or a caller that disconnected while queued is a 200 with ok=false: the council skips one seat.
         """
         complete = getattr(engine, "session_complete", None)
         if not callable(complete):
             raise HTTPException(status_code=404, detail="subscription-CLI session seats are not enabled")
         try:
             result = await complete(cli=req.cli, model=req.model, system=req.system, messages=req.messages,
-                                    max_output_tokens=req.max_output_tokens)
+                                    max_output_tokens=req.max_output_tokens,
+                                    is_cancelled=http_request.is_disconnected)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)[:300]) from exc
         except (ValueError, TypeError) as exc:
