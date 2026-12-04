@@ -64,6 +64,7 @@ SESSION_BIN_ENV = "MAXIMALIST_SESSION_{cli}_BIN"
 SESSION_HOME_ENV = "MAXIMALIST_SESSION_{cli}_HOME"
 
 SESSION_SUFFIX = "_session"
+LANE_REF_SEPARATOR = "::"  # <provider>::<model>, as fleet_lanes.LANE_SEPARATOR
 SESSION_CLIS = ("codex", "claude", "grok", "gemini")
 # Gemini is never implied: the Gemini CLI on these hosts may be configured for Vertex AI, which bills
 # a cloud project. It is seated only when the operator names it.
@@ -634,6 +635,38 @@ async def session_judge_canary(provider: str, model: str, prompt: str, cap: int,
     return completion.text, None, int((time.monotonic() - started) * 1000)
 
 
+COUNCIL_PHASE = "council"
+COUNCIL_MAX_MESSAGES = 64
+COUNCIL_MAX_PROMPT_CHARS = 200_000
+COUNCIL_MAX_OUTPUT_TOKENS = 8192
+_COUNCIL_ROLES = {"user": "USER", "assistant": "ASSISTANT"}
+
+
+def council_transcript(system: str, messages: list[dict[str, Any]]) -> str:
+    """One prompt for a CLI from a chat turn: the seat's system text, then the conversation in order.
+
+    The CLIs take a single prompt, not a message list. Roles other than user/assistant, non-text content and
+    oversized conversations are refused, so a council caller cannot smuggle tool results or blow the window."""
+    if not isinstance(system, str):
+        raise TypeError("system must be text")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages must be a non-empty list")
+    if len(messages) > COUNCIL_MAX_MESSAGES:
+        raise ValueError(f"at most {COUNCIL_MAX_MESSAGES} messages per council call")
+    lines: list[str] = []
+    for message in messages:
+        role = message.get("role") if isinstance(message, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if role not in _COUNCIL_ROLES or not isinstance(content, str):
+            raise ValueError("each message needs role 'user' or 'assistant' and text content")
+        lines.append(f"{_COUNCIL_ROLES[role]}: {content.strip()}")
+    prompt = (f"{system.strip()}\n\nConversation so far:\n" + "\n\n".join(lines)
+              + "\n\nReply to the last USER message as your seat. Answer in plain text; do not run tools.")
+    if len(prompt) > COUNCIL_MAX_PROMPT_CHARS:
+        raise ValueError(f"council prompt is {len(prompt)} characters; the limit is {COUNCIL_MAX_PROMPT_CHARS}")
+    return prompt
+
+
 def requested_session_clis(raw: str | None = None) -> tuple[str, ...]:
     """CLIs named by ``MAXIMALIST_SESSION_SEATS``; empty when the opt-in is off."""
     value = (os.environ.get(SESSION_SEATS_ENV, "") if raw is None else raw).strip().lower()
@@ -703,6 +736,8 @@ class SessionSeatPlan:
     homes: dict[str, str] = field(default_factory=dict)
     # Roster Trinity judges answered by these CLIs (``<cli>_session::<model>``); set by the engine.
     judges: tuple[str, ...] = ()
+    # Per-CLI cap on concurrent council calls (POST /session/complete), separate from run seats.
+    council_gates: dict[str, asyncio.Semaphore] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_env(cls, *, state_dir: str | Path, request_timeout_seconds: float) -> "SessionSeatPlan | None":
@@ -799,6 +834,45 @@ class SessionSeatPlan:
             )
             providers.register(name, SessionSeatAdapter(cli=cli, inner=inner))
             costs.free_providers.add(name)
+
+    def council_models(self, cli: str) -> tuple[str, ...]:
+        """Models a council call may name on ``cli``: its seat models plus its roster Trinity judges."""
+        provider = session_provider_name(cli)
+        judged = tuple(ref.partition(LANE_REF_SEPARATOR)[2] for ref in self.judges
+                       if ref.partition(LANE_REF_SEPARATOR)[0] == provider)
+        return tuple(dict.fromkeys((*self.models.get(cli, ()), *judged)))
+
+    async def council_complete(self, providers: ProviderRegistry, *, cli: str, model: str, system: str,
+                               messages: list[dict[str, Any]], max_output_tokens: int) -> dict[str, Any]:
+        """One swarm-council reply through a registered session CLI (same binary, login and lockdown as seats).
+
+        Raises LookupError for a CLI this worker does not enable and ValueError for a model it does not seat
+        or a malformed conversation. A CLI failure (usage limit, timeout, overrun) is returned as ok=False."""
+        cli = str(cli).strip().lower()
+        if cli not in self.clis:
+            raise LookupError(f"{cli!r} is not an enabled session CLI on this worker; enabled: {list(self.clis)}")
+        allowed = self.council_models(cli)
+        if model not in allowed:
+            raise ValueError(f"{cli} council seats answer only {list(allowed)}; got {model!r}")
+        prompt = council_transcript(system, messages)
+        name = session_provider_name(cli)
+        adapter = providers.adapter_for(name)
+        if adapter is None:
+            raise LookupError(f"{name} is not registered on this worker")
+        cap = _bounded_int(max_output_tokens, 2048, 64, COUNCIL_MAX_OUTPUT_TOKENS)
+        request = ProviderRequest(provider=name, seat_id="council", model=model, role="council", prompt=prompt,
+                                  context={}, phase=COUNCIL_PHASE, max_output_tokens=cap)
+        gate = self.council_gates.setdefault(cli, asyncio.Semaphore(self.concurrency))
+        started = time.monotonic()
+        async with gate:
+            try:
+                completion = await adapter.complete(request)
+            except ProviderError as exc:
+                return {"ok": False, "cli": cli, "model": model, "provider": name, "error": str(exc)[:400],
+                        "latency_ms": int((time.monotonic() - started) * 1000), "metering": SESSION_METERING}
+        return {"ok": True, "cli": cli, "model": model, "provider": name, "text": completion.text,
+                "output_tokens": completion.output_tokens, "latency_ms": int((time.monotonic() - started) * 1000),
+                "metering": SESSION_METERING}
 
     def runner_for(self, cli: str) -> BoundedSessionRunner:
         """One runner per CLI: each child sees only its own login variables, never another CLI's."""
