@@ -19,7 +19,6 @@ export const SESSION_SEAT_CLI = {
 
 type SessionSeatId = keyof typeof SESSION_SEAT_CLI;
 
-const DEFAULT_WORKER_BASE = "http://127.0.0.1:8157";
 // A CLI call can take minutes (the worker's own deadline is shorter); leave room for it to answer first.
 const SESSION_TIMEOUT_MS = 480_000;
 const MAX_RESPONSE_CHARS = 400_000;
@@ -38,9 +37,12 @@ function isSessionSeatId(id: string): id is SessionSeatId {
   return Object.prototype.hasOwnProperty.call(SESSION_SEAT_CLI, id);
 }
 
-/** Seats answered through CLI sessions. Always empty in the public edition. */
+/**
+ * Seats answered through CLI sessions. Empty in the public edition, and empty unless FUSION_WORKER_BASE names a
+ * loopback worker: there is no default port, so a council prompt never reaches an unrelated local service.
+ */
 export function sessionSeatIds(): Set<ModelId> {
-  if (PUBLIC_API_EDITION) return new Set();
+  if (PUBLIC_API_EDITION || !workerBase()) return new Set();
   const raw = process.env.SWARM_SESSION_SEATS?.trim().toLowerCase() ?? "";
   return new Set(
     raw
@@ -55,7 +57,8 @@ export function isSessionSeat(id: ModelId): boolean {
 }
 
 function workerBase(): string | undefined {
-  const raw = process.env.FUSION_WORKER_BASE?.trim() || DEFAULT_WORKER_BASE;
+  const raw = process.env.FUSION_WORKER_BASE?.trim();
+  if (!raw) return undefined;
   let url: URL;
   try {
     url = new URL(raw);
@@ -130,6 +133,7 @@ export async function sessionComplete(opts: {
       return { ok: false, error: `CLI session refused: ${detail}`.slice(0, 400) };
     }
     if (body.ok === true && typeof body.text === "string") {
+      // The worker answers with its first seat model when the picked one is not seated on that CLI.
       return {
         ok: true,
         text: body.text,

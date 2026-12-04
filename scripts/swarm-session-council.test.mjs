@@ -47,7 +47,11 @@ async function startWorker(t, reply) {
 }
 
 async function loadModules(t) {
-  const vite = await createViteServer({ root, logLevel: "silent", server: { middlewareMode: true } });
+  const vite = await createViteServer({
+    root,
+    logLevel: "silent",
+    server: { middlewareMode: true },
+  });
   t.after(() => vite.close());
   const engine = await vite.ssrLoadModule("/src/lib/swarm/engine.server.ts");
   const council = await vite.ssrLoadModule("/src/lib/swarm/session-council.server.ts");
@@ -69,7 +73,13 @@ const turn = (seats, picks = {}) => ({
 test("private council seats GPT and Grok answer through the worker's CLI OAuth sessions", async (t) => {
   const worker = await startWorker(t, (body) => ({
     status: 200,
-    payload: { ok: true, cli: body.cli, model: body.model, text: `${body.cli} says hi`, latency_ms: 5 },
+    payload: {
+      ok: true,
+      cli: body.cli,
+      model: body.model,
+      text: `${body.cli} says hi`,
+      latency_ms: 5,
+    },
   }));
   setEnv(t, {
     ECHO_SWARM_EDITION: "private-oauth",
@@ -98,9 +108,18 @@ test("private council seats GPT and Grok answer through the worker's CLI OAuth s
 test("a CLI failure skips that seat with the worker's reason", async (t) => {
   const worker = await startWorker(t, () => ({
     status: 200,
-    payload: { ok: false, cli: "codex", model: "gpt-6.2-sol", error: "codex host session: usage limit" },
+    payload: {
+      ok: false,
+      cli: "codex",
+      model: "gpt-6.2-sol",
+      error: "codex host session: usage limit",
+    },
   }));
-  setEnv(t, { ECHO_SWARM_EDITION: "private-oauth", FUSION_WORKER_BASE: worker.base, SWARM_SESSION_SEATS: "gpt" });
+  setEnv(t, {
+    ECHO_SWARM_EDITION: "private-oauth",
+    FUSION_WORKER_BASE: worker.base,
+    SWARM_SESSION_SEATS: "gpt",
+  });
   const { council } = await loadModules(t);
   const reply = await council.sessionComplete({
     id: "gpt",
@@ -113,9 +132,50 @@ test("a CLI failure skips that seat with the worker's reason", async (t) => {
 });
 
 test("session seats stay off in the public edition and off a loopback worker", async (t) => {
-  setEnv(t, { ECHO_SWARM_EDITION: "public-api", SWARM_SESSION_SEATS: "gpt,grok", FUSION_WORKER_BASE: undefined });
+  setEnv(t, {
+    ECHO_SWARM_EDITION: "public-api",
+    SWARM_SESSION_SEATS: "gpt,grok",
+    FUSION_WORKER_BASE: undefined,
+  });
   const { council } = await loadModules(t);
   assert.equal(council.sessionSeatIds().size, 0);
+});
+
+test("without FUSION_WORKER_BASE there are no session seats and no default port is tried", async (t) => {
+  setEnv(t, {
+    ECHO_SWARM_EDITION: "private-oauth",
+    SWARM_SESSION_SEATS: "gpt,grok",
+    FUSION_WORKER_BASE: undefined,
+  });
+  const { council } = await loadModules(t);
+  assert.equal(council.sessionSeatIds().size, 0);
+  const reply = await council.sessionComplete({
+    id: "gpt",
+    model: "gpt-6.2-sol",
+    system: "s",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(reply.ok, false);
+});
+
+test("a CLI-session conductor is never promised call_peer and is told to answer directly", async (t) => {
+  const worker = await startWorker(t, (body) => ({
+    status: 200,
+    payload: { ok: true, cli: body.cli, model: body.model, text: "direct answer", latency_ms: 5 },
+  }));
+  setEnv(t, {
+    ECHO_SWARM_EDITION: "private-oauth",
+    FUSION_WORKER_BASE: worker.base,
+    SWARM_SESSION_SEATS: "gpt,grok",
+  });
+  const { engine } = await loadModules(t);
+  const result = await engine.runSwarm({ ...turn(["gpt", "grok"]), mode: "conductor" });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(worker.calls.length, 1);
+  const { system, messages } = worker.calls[0].body;
+  assert.doesNotMatch(system, /call_peer/);
+  assert.doesNotMatch(messages.at(-1).content, /call_peer/);
+  assert.match(messages.at(-1).content, /answer the brief directly/);
 });
 
 test("a non-loopback worker base is refused", async (t) => {
