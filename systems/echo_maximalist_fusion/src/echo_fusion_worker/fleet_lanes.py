@@ -32,7 +32,15 @@ import httpx
 from maximalist_reconstructed import CostTable, ProviderRegistry
 from maximalist_reconstructed.config import ROLE_FAMILIES, SeatConfig, SeatRegistry
 from maximalist_reconstructed.control import PricingRate
-from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest
+from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest, ProviderTarget
+
+from .session_seats import (
+    SESSION_METERING,
+    TRINITY_JSON_INSTRUCTION,
+    is_session_provider,
+    session_judge_canary,
+    session_output_floor,
+)
 
 FLEET_PROVIDER = "fleet_gate"
 LANE_SEPARATOR = "::"
@@ -73,6 +81,17 @@ OUTPUT_FLOOR_ENV = "MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS"
 # core reserves and accounts for the enlarged cap, so the budget ledger stays exact.
 _OUTPUT_FLOOR_RULES: tuple[tuple[str, str, str], ...] = (
     (r"^openai$", r"^gpt-6", "2048"),
+    # Reasoning seat lanes that spent the whole 512-token seat cap thinking and returned no text
+    # (2026-12-03 recert journeys: deepseek-v4-pro 9/9 and minimax-m3 3/3 empty calls at exactly 512
+    # completion tokens; nemotron-3-ultra 3 in the canary; qwen3p8-max / gpt-oss-120b in the 2026-09-24
+    # quarantine). At 2048 they answer with < 700 completion tokens.
+    (r"^deepseek$", r"deepseek-v4-pro|deepseek-reasoner", "2048"),
+    (r"^(fireworks|together)$", r"minimax-m3", "2048"),
+    (r"^fireworks$", r"nemotron-3-ultra|qwen3p8-max|gpt-oss", "2048"),
+    # Gemini thinking flash lanes: the gate does not bound thinking tokens by max_tokens, so a 512-token
+    # seat reservation is overrun (2026-12-03 run_62e628f9: gemini-2.5-flash 764 -> BudgetExceeded aborted
+    # the run; gemini-3.5-flash reached 898). This is a buffer, not a cap. flash-lite honors the cap.
+    (r"^google$", r"^gemini-(2\.5|3(\.\d+)?)-flash$", "2048"),
     # The Claude Code CLI has no max-tokens flag, so pool lanes reserve the maximum envelope.
     (r"^anthropic$", r".", "4096"),
 )
@@ -88,6 +107,33 @@ def trinity_output_floor(raw: str | None = None) -> int:
         return min(max(int(value), 0), 4096)
     except ValueError:
         return 2048
+
+
+# Trinity-only widening for judges whose full verdict does not fit the shared Trinity floor; seat calls on these
+# lanes keep the seat cap. 2026-12-03 judge probe: anthropic-api/claude-opus-5-5 hit finish=length at 2048 on a
+# 37K-token Trinity prompt and stopped on its own at 1637 with an 8192 cap. Widening every judge to 4096 would
+# reserve ~97K of the run's 100K output budget, so only the lanes that need it widen.
+# Staging journey run_d4a42034 (2026-12-03): fireworks nemotron-3-ultra wrote 1231, 2048 and 2048 Trinity tokens.
+# The core drops a cut-off verdict as invalid JSON, so passes 2 and 3 fused only two judges. Opus wrote 2035-2099.
+_TRINITY_FLOOR_RULES: tuple[tuple[str, str, int], ...] = (
+    (r"^anthropic-api$", r"opus", 4096),
+    (r"^fireworks$", r"nemotron-3-ultra", 4096),
+    # Subscription-CLI judges (codex_session::gpt-6-astra): a CLI has no max-tokens flag, so the seat adapter fails
+    # a reply above the reserve instead of truncating it; they reserve the widest Trinity envelope.
+    (r"^(codex|claude|grok|gemini)_session$", r".", 4096),
+)
+
+
+def trinity_lane_floor(provider: str, model: str) -> int:
+    for provider_pattern, model_pattern, floor in _TRINITY_FLOOR_RULES:
+        if re.search(provider_pattern, provider.lower()) and re.search(model_pattern, model.lower()):
+            return floor
+    return 0
+
+
+def trinity_reserve(provider: str, model: str) -> int:
+    """Output tokens a Trinity call on this lane reserves; the roster's judge canary uses the same envelope."""
+    return max(lane_output_floor(provider, model), trinity_output_floor(), trinity_lane_floor(provider, model))
 
 
 def lane_output_floor(provider: str, model: str, raw: str | None = None) -> int:
@@ -109,6 +155,40 @@ def lane_call_controls(provider: str, model: str) -> dict[str, str]:
         if re.search(provider_pattern, provider.lower()) and re.search(model_pattern, model.lower()):
             return {"reasoning_effort": effort}
     return {}
+
+
+TRINITY_MIN_CONTEXT_ENV = "MAXIMALIST_FLEET_TRINITY_MIN_CONTEXT"
+DEFAULT_TRINITY_MIN_CONTEXT = 65536
+
+
+def trinity_min_context(raw: str | None = None) -> int:
+    """Smallest known context window (tokens) a non-pinned Trinity judge may have.
+
+    Trinity prompts carry the ranked findings, contradictions, dissent and the previous candidate and
+    grow each fusion pass (~20K-25K tokens in run_9a46c6d0, plus the 2048-token output floor). A 24K
+    Workers AI lane answered pass 1 and returned HTTP 413 on passes 2 and 3. Lanes without a catalog
+    window are not excluded; the catalog can overstate a window (it lists that lane at 32768), so the
+    floor sits well above the observed prompt size.
+    """
+    value = os.environ.get(TRINITY_MIN_CONTEXT_ENV, str(DEFAULT_TRINITY_MIN_CONTEXT)) if raw is None else raw
+    try:
+        return max(int(value), 0)
+    except ValueError:
+        return DEFAULT_TRINITY_MIN_CONTEXT
+
+
+def catalog_context_window(row: dict[str, Any]) -> int | None:
+    """The gate catalog's context_window for a lane, or None when the catalog has none."""
+    try:
+        value = int(row.get("context_window") or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def fits_trinity_window(lane: dict[str, Any], floor: int | None = None) -> bool:
+    window = catalog_context_window(lane)
+    return window is None or window >= (trinity_min_context() if floor is None else floor)
 
 
 def trinity_pins(raw: str | None = None) -> list[str]:
@@ -231,6 +311,86 @@ COMPACT_CANARY_PROMPT = ('Return only compact JSON: {"status": "READY", "summary
                          'plus automatic restart protects a home AI cluster from storm outages>"}')
 
 
+# Pinned lanes are Trinity candidates, so the roster verifies them as judges: a short fused verdict in JSON inside
+# the lane's Trinity reserve. The seat canary's READY line is an instruction-following check, not a judging one
+# (2026-12-03: grok-4.6 explained the pump without writing READY and missed the roster while judging well).
+JUDGE_CANARY_PROMPT = ('You are a Trinity judge fusing two seat answers. Seat A: "A UPS with automatic restart '
+                       'protects a home AI cluster from storm outages." Seat B: "It only covers outages shorter '
+                       'than the battery runtime; longer outages still need a clean shutdown." Return only compact '
+                       'JSON with keys answer, confidence (0 to 1), supported_claims, weak_claims and unresolved.')
+SEAT_MAX_OUTPUT_USD_ENV = "MAXIMALIST_FLEET_SEAT_MAX_OUTPUT_USD_PER_MILLION"
+DEFAULT_SEAT_MAX_OUTPUT_USD_PER_MILLION = 20.0
+
+
+def seat_max_output_usd(raw: str | None = None) -> float:
+    """Pinned judges priced above this output rate (USD per 1M tokens) judge only and never take fleet seats."""
+    value = os.environ.get(SEAT_MAX_OUTPUT_USD_ENV, "") if raw is None else raw
+    try:
+        return float(value) if value.strip() else DEFAULT_SEAT_MAX_OUTPUT_USD_PER_MILLION
+    except ValueError:
+        return DEFAULT_SEAT_MAX_OUTPUT_USD_PER_MILLION
+
+
+def _json_verdict(text: str) -> dict[str, Any] | None:
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        value = json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def judge_canary_error(body: dict[str, Any], provider: str, model: str, cap: int) -> str | None:
+    """None when the lane returned a complete JSON verdict inside ``cap``; otherwise why it cannot judge."""
+    if not body.get("ok"):
+        return str(body.get("error") or "call failed")[:160]
+    mismatch = served_mismatch(body, provider, model)
+    if mismatch:
+        return mismatch
+    finish = str(body.get("finish_reason") or "").lower()
+    if finish in {"length", "max_tokens"}:
+        return f"verdict cut off at the {cap}-token Trinity reserve (finish_reason={finish})"
+    if not honors_token_cap(body, cap):
+        return "does not honor max_tokens (reported completion exceeds the Trinity reserve)"
+    verdict = _json_verdict(str(body.get("text") or ""))
+    if verdict is None:
+        return "verdict is not a JSON object"
+    if "answer" not in verdict:
+        return "verdict JSON has no answer field"
+    return None
+
+
+TRINITY_CUT_OFF_FINISH = frozenset({"length", "max_tokens"})
+
+
+def trinity_verdict_error(text: str) -> str | None:
+    """Why the core would drop this Trinity reply from fusion, or None when it keeps it.
+
+    Mirrors ``maximalist_reconstructed.fusion.FusionEngine._parse_candidate_mapping`` (core 0.5.3): strip a
+    code fence, parse the JSON, else the outermost ``{...}`` slice; the value must be an object with a
+    non-empty ``answer``. The core drops a reply that fails this silently (echo-swarm#27), so the worker
+    fails the call instead: the ledger counts it and the judge's backup answers in its place.
+    """
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", str(text).strip(), flags=re.IGNORECASE)
+    try:
+        value = json.loads(cleaned)
+    except ValueError:
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start < 0 or end <= start:
+            return "verdict is not JSON (cut off or prose)"
+        try:
+            value = json.loads(cleaned[start:end + 1])
+        except ValueError:
+            return "verdict JSON does not parse (cut off or malformed)"
+    if not isinstance(value, dict):
+        return "verdict is not a JSON object"
+    if not str(value.get("answer", "")).strip():
+        return "verdict JSON has no answer"
+    return None
+
+
 def honors_token_cap(body: dict[str, Any], cap: int, *, slack: int = 32) -> bool:
     """The core reserves ``max_output_tokens`` per call and aborts the run on overrun, so a lane
     whose reported completion (e.g. uncapped reasoning tokens) exceeds the cap cannot be seated."""
@@ -308,6 +468,7 @@ class FleetRoster:
     trinity: list[str]
     planner: str
     path: str = ""
+    pins: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "FleetRoster":
@@ -323,7 +484,8 @@ class FleetRoster:
         planner = str(data.get("planner") or "")
         if len(trinity) != 3 or not set(trinity) <= refs or planner not in refs:
             raise ValueError("fleet roster trinity/planner must reference roster lanes")
-        return cls(float(data["generated_at"]), lanes, trinity, planner, str(target))
+        pins = [str(item) for item in data.get("trinity_pins") or []]
+        return cls(float(data["generated_at"]), lanes, trinity, planner, str(target), pins)
 
     def age_seconds(self, now: float | None = None) -> float:
         return max(0.0, (now or time.time()) - self.generated_at)
@@ -337,6 +499,17 @@ class FleetRoster:
 
     def families(self) -> list[str]:
         return sorted({lane["family"] for lane in self.lanes})
+
+    def judge_backups(self) -> list[dict[str, Any]]:
+        """Judge-canary-verified lanes that are not seated in the Trinity, ladder order first.
+
+        They answer a Trinity call when a seated judge fails or returns a verdict the core would drop. Only
+        lanes that passed the judge canary (``judge_verified`` is True) qualify, so a backup meets the same
+        bar as a seated judge."""
+        seated = set(self.trinity)
+        verified = [lane for lane in self.lanes if lane.get("judge_verified") is True and lane["ref"] not in seated]
+        rank = {ref: index for index, ref in enumerate(self.pins)}
+        return sorted(verified, key=lambda lane: (rank.get(lane["ref"], len(rank)), -lane_strength(lane)))
 
     def cost_table(self) -> CostTable:
         rates = [PricingRate(provider=FLEET_PROVIDER, model=lane["ref"],
@@ -367,8 +540,7 @@ class FleetGateAdapter:
         if trinity and is_pool_lane(provider):
             prompt += "\n\nKeep the entire response under 900 words."
         if trinity:
-            prompt += ("\n\nReturn ONLY a JSON object with keys answer (string), confidence (0-1), "
-                       "supported_claims, weak_claims, unresolved (arrays of strings).")
+            prompt += TRINITY_JSON_INSTRUCTION
         body = await self.gate.invoke(
             "echo.llm.call",
             {"provider": provider, "model": model, "prompt": prompt,
@@ -384,6 +556,11 @@ class FleetGateAdapter:
         mismatch = served_mismatch(body, provider, model)
         if mismatch:
             raise ProviderError(f"fleet lane {provider}/{model} {mismatch}", retryable=False)
+        finish = str(body.get("finish_reason") or "").lower()
+        if trinity and finish in TRINITY_CUT_OFF_FINISH:
+            raise ProviderError(f"fleet lane {provider}/{model} Trinity verdict cut off at the "
+                                f"{int(request.max_output_tokens)}-token reserve (finish_reason={finish})",
+                                retryable=False)
         text = body.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ProviderError(f"fleet lane {provider}/{model} returned no text")
@@ -429,6 +606,13 @@ def fleet_registry(roster: FleetRoster, seat_count: int = SEAT_COUNT) -> SeatReg
             break
 
     def seat(seat_id: str, lane: dict[str, Any], role: str, domains: tuple[str, ...]) -> SeatConfig:
+        if is_session_provider(str(lane.get("provider", ""))):
+            # A roster judge answered by a subscription CLI: its own provider, never routed through the gate.
+            return SeatConfig(
+                id=seat_id, provider=str(lane["provider"]), model=str(lane["model"]), role=role, domains=domains,
+                provider_family=lane["family"], independence_group=lane["family"], cost_class="free",
+                latency_class="slow", privacy_class="external", locality="remote",
+            )
         cost = float(lane["input_usd_per_million"]) + float(lane["output_usd_per_million"])
         return SeatConfig(
             id=seat_id, provider=FLEET_PROVIDER, model=lane["ref"], role=role, domains=domains,
@@ -454,22 +638,78 @@ def fleet_registry(roster: FleetRoster, seat_count: int = SEAT_COUNT) -> SeatReg
 
 
 class FleetProviderRegistry(ProviderRegistry):
-    """Registry that widens the reserved output envelope for lanes listed in ``_OUTPUT_FLOOR_RULES``."""
+    """Registry that widens the reserved output envelope for lanes listed in ``_OUTPUT_FLOOR_RULES``,
+    backs every Trinity judge with the roster's verified backup judges, and fails a Trinity reply the core
+    would drop (echo-swarm#27)."""
+
+    def __init__(self, roster: FleetRoster | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.roster = roster
+
+    def fallback_targets_for(self, request: ProviderRequest) -> list[Any]:
+        if request.phase == "trinity":
+            return self.judge_backup_targets(request)
+        # A failed subscription-CLI seat stays failed: no configured fallback may answer in its place.
+        return [] if is_session_provider(request.provider) else super().fallback_targets_for(request)
+
+    def judge_backup_targets(self, request: ProviderRequest) -> list[ProviderTarget]:
+        """Backups for a failed judge: same family first, then families not seated, then the rest.
+
+        The core tries them in order once the judge's own attempts fail, and records each switch in the
+        run's ``fallback_events``. A backup never backs itself up."""
+        if self.roster is None:
+            return []
+        provider = request.provider.strip().lower()
+        failing = request.model if provider == FLEET_PROVIDER else lane_ref(provider, request.model)
+        failing_lane = self.roster.lane(failing)
+        family = failing_lane["family"] if failing_lane else None
+        seated = {lane["family"] for ref in self.roster.trinity if (lane := self.roster.lane(ref))}
+        backups = [lane for lane in self.roster.judge_backups() if lane["ref"] != failing]
+        backups.sort(key=lambda lane: (lane["family"] != family, lane["family"] in seated))
+        targets: list[ProviderTarget] = []
+        for lane in backups:
+            lane_provider = str(lane["provider"]).strip().lower()
+            if is_session_provider(lane_provider):
+                if lane_provider in self.registered_names:
+                    targets.append(ProviderTarget(lane_provider, str(lane["model"])))
+            else:
+                targets.append(ProviderTarget(FLEET_PROVIDER, str(lane["ref"])))
+        return targets
+
+    async def invoke(self, adapter: Any, request: ProviderRequest) -> Any:  # type: ignore[override]
+        output = await adapter.complete(request)
+        if request.phase == "trinity":
+            text = output.text if isinstance(output, ProviderCompletion) else str(output)
+            reason = trinity_verdict_error(text)
+            if reason:
+                print(f"WARNING Trinity judge {request.provider}/{request.model} seat {request.seat_id}: {reason}; "
+                      "trying its backup judge", file=sys.stderr, flush=True)
+                raise ProviderError(f"Trinity judge {request.provider}/{request.model}: {reason}", retryable=False)
+        return output
 
     def prepare(self, request: ProviderRequest, **kwargs: Any) -> tuple[Any, ProviderRequest]:
         adapter, resolved = super().prepare(request, **kwargs)
+        if is_session_provider(resolved.provider):
+            # The CLIs have no max-tokens flag; the seat reserves the session envelope instead, a judge its
+            # Trinity envelope.
+            floor = session_output_floor()
+            if resolved.phase == "trinity":
+                floor = max(floor, trinity_reserve(resolved.provider, str(resolved.model)))
+            if floor > int(resolved.max_output_tokens):
+                resolved = replace(resolved, max_output_tokens=floor)
+            return adapter, resolved
         if LANE_SEPARATOR in str(resolved.model):
             provider, model = split_lane_ref(str(resolved.model))
             floor = lane_output_floor(provider, model)
             if resolved.phase == "trinity":
-                floor = max(floor, trinity_output_floor())
+                floor = max(floor, trinity_output_floor(), trinity_lane_floor(provider, model))
             if floor > int(resolved.max_output_tokens):
                 resolved = replace(resolved, max_output_tokens=floor)
         return adapter, resolved
 
 
 def build_fleet_providers(roster: FleetRoster) -> ProviderRegistry:
-    providers = FleetProviderRegistry()
+    providers = FleetProviderRegistry(roster)
     providers.register(FLEET_PROVIDER, FleetGateAdapter(roster))
     return providers
 
@@ -481,7 +721,7 @@ _TRINITY_MAX_OUTPUT_USD_PER_MILLION = 30.0
 
 
 _TINY = re.compile(r"(^|[^0-9.])(0\.\d+|1|1\.5|2|3)b(\b|[-_])", re.IGNORECASE)
-_FRONTIER = ((r"gpt-5|claude-(opus|sonnet|fable)|grok-[4-9]", 1000), (r"gemini-3", 800),
+_FRONTIER = ((r"gpt-[5-9]|claude-(opus|sonnet|fable)|grok-[4-9]", 1000), (r"gemini-3", 800),
              (r"(^|/)gpt-4(o|\.1)(?!-mini)", 500), (r"inkling|kimi-k2", 300))
 
 
@@ -509,13 +749,17 @@ def select_trinity_and_planner(lanes: list[dict[str, Any]],
     pinned: list[dict[str, Any]] = []
     for ref in pins:
         lane = by_ref.get(ref)
-        if lane is not None and lane["family"] not in {item["family"] for item in pinned}:
+        if (lane is not None and lane.get("judge_verified") is not False
+                and lane["family"] not in {item["family"] for item in pinned}):
             pinned.append(lane)
     pool = [lane for lane in lanes
             if not (lane.get("pricing_source", "").startswith("published")
                     and float(lane["output_usd_per_million"]) > _TRINITY_MAX_OUTPUT_USD_PER_MILLION)]
+    floor = trinity_min_context()
     best_by_family: dict[str, dict[str, Any]] = {}
-    for lane in pool:
+    # A lane that failed the judge canary never judges, pinned or not.
+    for lane in (lane for lane in pool
+                 if fits_trinity_window(lane, floor) and lane.get("judge_verified") is not False):
         current = best_by_family.get(lane["family"])
         if current is None or (lane_strength(lane), -int(lane.get("latency_ms", 0))) > (
                 lane_strength(current), -int(current.get("latency_ms", 0))):
@@ -530,8 +774,10 @@ def select_trinity_and_planner(lanes: list[dict[str, Any]],
     trinity = pinned[:3] + fill
     if len(trinity) < 3:
         raise ValueError("fleet roster cannot seat a three-family Trinity")
-    planner = next((lane for marker in _PLANNER_MODELS for lane in lanes if marker in lane["model"].lower()),
-                   None) or max(pool, key=lane_strength)
+    # The planner is always a gate lane: a subscription-CLI lane is only ever a pinned judge.
+    plannable = [lane for lane in lanes if not is_session_provider(str(lane.get("provider", "")))]
+    planner = next((lane for marker in _PLANNER_MODELS for lane in plannable if marker in lane["model"].lower()),
+                   None) or max((lane for lane in pool if lane in plannable), key=lane_strength)
     return [lane["ref"] for lane in trinity], planner["ref"]
 
 
@@ -549,12 +795,53 @@ def reselect_roster(path: Path) -> dict[str, Any]:
     document["lanes"] = lanes
     pins = trinity_pins()
     document["trinity"], document["planner"] = select_trinity_and_planner(lanes, pins)
-    document["trinity_pins"] = pins
-    document["trinity_pin_misses"] = [ref for ref in pins if ref not in document["trinity"]]
+    record_trinity_state(document, pins)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(document, indent=1), encoding="utf-8")
     os.replace(temporary, path)
+    warn_if_degraded(document)
     return document
+
+
+def record_trinity_state(document: dict[str, Any], pins: list[str]) -> None:
+    """Record how the pin ladder resolved so a fallback Trinity is never silent (2026-12-03: all three frontier
+    pins missed and the roster said nothing). Degraded = the ladder's first three families are not all seated."""
+    lanes = {lane["ref"]: lane for lane in document.get("lanes", [])}
+    failures = {item["ref"]: item.get("error") for item in (document.get("canary") or {}).get("failures", [])}
+    previous = document.get("trinity_pin_miss_reasons") or {}
+    trinity = list(document.get("trinity") or [])
+    seated = {lanes[ref]["family"] for ref in trinity if ref in lanes}
+    head: list[str] = []
+    for ref in pins:
+        provider, _, model = ref.partition(LANE_SEPARATOR)
+        family = model_family(provider, model)
+        if family not in head:
+            head.append(family)
+    reasons: dict[str, str] = {}
+    for ref in pins:
+        if ref in trinity:
+            continue
+        lane = lanes.get(ref)
+        if lane is None:
+            reasons[ref] = str(failures.get(ref) or previous.get(ref)
+                               or "not in the roster (no active catalog row, excluded or quarantined)")[:240]
+        elif lane.get("judge_verified") is False:
+            reasons[ref] = f"failed the judge canary: {lane.get('judge_error')}"[:240]
+        elif lane["family"] in seated:
+            reasons[ref] = "family already seated by a higher pin"
+        else:
+            reasons[ref] = "below the first three verified pins"
+    document["trinity_pins"] = list(pins)
+    document["trinity_pin_misses"] = list(reasons)
+    document["trinity_pin_miss_reasons"] = reasons
+    document["trinity_degraded"] = bool(pins) and not set(head[:3]) <= seated
+
+
+def warn_if_degraded(document: dict[str, Any]) -> None:
+    if document.get("trinity_degraded"):
+        misses = "; ".join(f"{ref}: {why}" for ref, why in (document.get("trinity_pin_miss_reasons") or {}).items())
+        print(f"WARNING Trinity degraded: seated {document.get('trinity')}; pin misses: {misses}",
+              file=sys.stderr, flush=True)
 
 
 def _find_lane_list(payload: Any) -> list[dict[str, Any]]:
@@ -568,14 +855,35 @@ def _find_lane_list(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+# Gate call_kinds whose catalog rows answer a plain chat prompt through echo.llm.call, so the roster
+# canary can seat them. vertex_generate = Google Vertex AI generateContent (google::gemini-4-argon,
+# OAuth on the funded project), admitted 2026-11-04 (#49854); it was filtered out before.
+SEATABLE_CALL_KINDS = frozenset({"openai_compat", "anthropic_cli", "dedicated_endpoint", "vertex_generate"})
+
+
+def is_seatable_lane(lane: dict[str, Any]) -> bool:
+    """An active catalog row with a chat-capable call_kind whose model id is neither a non-chat model
+    (audio/image/embed/...) nor a router alias (openrouter/free, auto)."""
+    model_id = str(lane.get("model_id") or "")
+    return (bool(lane.get("is_active")) and lane.get("call_kind") in SEATABLE_CALL_KINDS
+            and not _NON_CHAT.search(model_id) and not _ROUTER_ALIAS.search(model_id))
+
+
+ROSTER_LANE_FIELDS = ("ref", "provider", "model", "family", "input_usd_per_million", "output_usd_per_million",
+                      "pricing_source", "latency_ms", "canary_mode", "trinity_only", "context_window",
+                      "judge_verified", "judge_error")
+
+
+def roster_lane_record(item: dict[str, Any]) -> dict[str, Any]:
+    """The persisted roster entry for one passing canary result."""
+    return {key: item.get(key) for key in ROSTER_LANE_FIELDS}
+
+
 async def build_roster(*, out: Path, concurrency: int, per_family: int, include_degraded: int,
                        max_input_usd_per_million: float) -> dict[str, Any]:
     gate = _Gate(timeout=90.0)
     listing = await gate.invoke("echo.llm.list", {}, reason="MAXIMALIST fleet roster discovery", timeout=60)
-    lanes = [lane for lane in _find_lane_list(listing)
-             if lane.get("is_active") and lane.get("call_kind") in {"openai_compat", "anthropic_cli", "dedicated_endpoint"}
-             and not _NON_CHAT.search(str(lane.get("model_id") or ""))
-             and not _ROUTER_ALIAS.search(str(lane.get("model_id") or ""))]
+    lanes = [lane for lane in _find_lane_list(listing) if is_seatable_lane(lane)]
     candidates = [lane for lane in lanes if lane.get("health_status") == "ok"]
     degraded: dict[str, int] = {}
     for lane in lanes:
@@ -599,23 +907,32 @@ async def build_roster(*, out: Path, concurrency: int, per_family: int, include_
         record = {"ref": lane_ref(provider, model), "provider": provider, "model": model,
                   "family": model_family(provider, model), "input_usd_per_million": rate_in,
                   "output_usd_per_million": rate_out, "pricing_source": source,
-                  "catalog_health": lane.get("health_status"), "trinity_only": is_pool_lane(provider)}
+                  "catalog_health": lane.get("health_status"), "trinity_only": is_pool_lane(provider),
+                  "context_window": catalog_context_window(lane)}
         if rate_in > max_input_usd_per_million:
             return {**record, "ok": False, "error": "input price above roster ceiling"}
-        async def probe(prompt: str) -> tuple[bool, int, str | None]:
+        pinned = record["ref"] in pins
+        judge_only = pinned and not is_pool_lane(provider) and rate_out > seat_max_output_usd()
+
+        async def call(prompt: str, cap: int) -> tuple[dict[str, Any] | None, int, str | None]:
             async with semaphore:
                 started = time.monotonic()
                 try:
                     body = await gate.invoke("echo.llm.call", {
                         "provider": provider, "model": model, "prompt": prompt,
-                        "max_tokens": CANARY_MAX_TOKENS, "temperature": 0,
+                        "max_tokens": cap, "temperature": 0,
                         "purpose": POOL_PURPOSE if is_pool_lane(provider) else "maximalist_fleet_roster_canary",
                         "allow_reroute": False, **lane_call_controls(provider, model)},
-                        reason=f"MAXIMALIST fleet roster canary ({CANARY_MAX_TOKENS} tokens) for lane {provider}/{model}",
-                        timeout=75)
+                        reason=f"MAXIMALIST fleet roster canary ({cap} tokens) for lane {provider}/{model}",
+                        timeout=75 if cap <= CANARY_MAX_TOKENS else 180)
                 except Exception as exc:  # noqa: BLE001 - every failure is recorded, none is fatal
-                    return False, 0, f"{type(exc).__name__}: {str(exc)[:120]}"
-                latency = int((time.monotonic() - started) * 1000)
+                    return None, 0, f"{type(exc).__name__}: {str(exc)[:120]}"
+                return body, int((time.monotonic() - started) * 1000), None
+
+        async def probe(prompt: str) -> tuple[bool, int, str | None]:
+            body, latency, failure = await call(prompt, CANARY_MAX_TOKENS)
+            if body is None:
+                return False, 0, failure
             text = str(body.get("text") or "")
             mismatch = served_mismatch(body, provider, model) if body.get("ok") else None
             if body.get("ok") and not mismatch and not honors_token_cap(body, CANARY_MAX_TOKENS):
@@ -623,17 +940,59 @@ async def build_roster(*, out: Path, concurrency: int, per_family: int, include_
             ok = bool(body.get("ok")) and not mismatch and "ready" in text.lower()
             return ok, latency, None if ok else str(mismatch or body.get("error") or text[:80] or "no text")[:160]
 
-        ok, latency, error = await probe(CANARY_PROMPT)
-        mode = "long_form"
-        if not ok and record["ref"] in pins and any(marker in str(error) for marker in ("empty content", "does not honor max_tokens", "Timeout", "timed out")):
-            # Pinned lanes that spend a long-form budget on reasoning still get seated when they answer a
-            # compact Trinity-style prompt inside the same cap; seat failures at runtime stay non-fatal.
-            ok, latency, compact_error = await probe(COMPACT_CANARY_PROMPT)
-            mode = "compact_pin"
-            error = None if ok else f"{error}; compact: {compact_error}"
-        return {**record, "ok": ok, "latency_ms": latency, "canary_mode": mode, "error": error}
+        judge_verified: bool | None = None
+        judge_error: str | None = None
+        judge_latency = 0
+        if pinned:
+            cap = trinity_reserve(provider, model)
+            body, judge_latency, judge_error = await call(JUDGE_CANARY_PROMPT, cap)
+            if body is not None:
+                judge_error = judge_canary_error(body, provider, model, cap)
+            judge_verified = judge_error is None
+        if judge_only:
+            seat_ok, latency, error, mode = False, judge_latency, "premium pinned judge: not seated", "judge_pin"
+        else:
+            seat_ok, latency, error = await probe(CANARY_PROMPT)
+            mode = "long_form"
+            if not seat_ok and pinned and any(marker in str(error) for marker in ("empty content", "does not honor max_tokens", "Timeout", "timed out")):
+                # Pinned lanes that spend a long-form budget on reasoning still get seated when they answer a
+                # compact Trinity-style prompt inside the same cap; seat failures at runtime stay non-fatal.
+                seat_ok, latency, compact_error = await probe(COMPACT_CANARY_PROMPT)
+                mode = "compact_pin"
+                error = None if seat_ok else f"{error}; compact: {compact_error}"
+        ok = seat_ok or bool(judge_verified)
+        if ok and not seat_ok:
+            mode, latency = "judge_pin", judge_latency
+        if not ok and judge_error:
+            error = f"{error}; judge: {judge_error}"
+        return {**record, "ok": ok, "latency_ms": latency, "canary_mode": mode, "error": None if ok else error,
+                "trinity_only": is_pool_lane(provider) or not seat_ok, "judge_verified": judge_verified,
+                "judge_error": judge_error}
 
-    results = await asyncio.gather(*(canary(lane) for lane in candidates))
+    # Subscription-CLI pins (codex_session::gpt-6-astra) are not catalog rows: their judge canary runs through the
+    # same CLI, binary, login and lockdown the worker's judge seat uses, never through the gate. Commander
+    # 2026-12-03: GPT judges use the Codex CLI's ChatGPT login, not metered OpenAI API credits.
+    session_pins = [ref for ref in pins if is_session_provider(ref.partition(LANE_SEPARATOR)[0])]
+
+    async def session_judge(ref: str) -> dict[str, Any]:
+        provider, _, model = ref.partition(LANE_SEPARATOR)
+        text, error, latency = await session_judge_canary(
+            provider, model, JUDGE_CANARY_PROMPT, trinity_reserve(provider, model),
+            working_directory=out.parent / "session-judge-canary")
+        if error is None:
+            verdict = _json_verdict(text or "")
+            if verdict is None:
+                error = "verdict is not a JSON object"
+            elif not str(verdict.get("answer", "")).strip():
+                error = "verdict JSON has no answer field"
+        return {"ref": ref, "provider": provider, "model": model, "family": model_family(provider, model),
+                "input_usd_per_million": 0.0, "output_usd_per_million": 0.0, "pricing_source": SESSION_METERING,
+                "catalog_health": None, "trinity_only": True, "context_window": None, "ok": error is None,
+                "latency_ms": latency, "canary_mode": "session_judge", "error": error,
+                "judge_verified": error is None, "judge_error": error}
+
+    results = await asyncio.gather(*(canary(lane) for lane in candidates),
+                                   *(session_judge(ref) for ref in session_pins))
     passing = sorted((item for item in results if item["ok"]), key=lambda item: (item["family"], item["latency_ms"]))
     kept: list[dict[str, Any]] = []
     for family in sorted({item["family"] for item in passing}):
@@ -652,18 +1011,17 @@ async def build_roster(*, out: Path, concurrency: int, per_family: int, include_
         "schema": ROSTER_SCHEMA, "generated_at": time.time(),
         "generated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "profile": "MAXIMALIST_RECONSTRUCTED", "historical_parity": False,
-        "lanes": [{key: item[key] for key in ("ref", "provider", "model", "family", "input_usd_per_million",
-                                              "output_usd_per_million", "pricing_source", "latency_ms", "canary_mode",
-                                              "trinity_only")}
-                  for item in kept],
+        "lanes": [roster_lane_record(item) for item in kept],
         "trinity": trinity, "planner": planner,
         "canary": {"candidates": len(candidates), "passed": len(passing),
                    "failures": [{"ref": item["ref"], "error": item["error"]} for item in results if not item["ok"]]},
     }
+    record_trinity_state(document, pins)
     out.parent.mkdir(parents=True, exist_ok=True)
     temporary = out.with_suffix(".tmp")
     temporary.write_text(json.dumps(document, indent=1), encoding="utf-8")
     os.replace(temporary, out)
+    warn_if_degraded(document)
     return document
 
 
