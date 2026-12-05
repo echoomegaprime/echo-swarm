@@ -43,6 +43,8 @@ export interface FleetLive {
   forgeMs?: number;
   temperMs?: number;
   env: Partial<Record<KeyField, boolean>>;
+  /** Seats answered on CLI OAuth logins through the fusion worker (private edition). */
+  session?: ModelId[];
 }
 
 interface SwarmState {
@@ -273,6 +275,7 @@ export const useSwarm = create<SwarmState>()(
 
 export function isConnected(id: ModelId, keys: ProviderKeys, live: FleetLive): boolean {
   const def = MODELS[id];
+  if (live.session?.includes(id)) return true;
   if (id === "grok") return Boolean(keys.grok?.trim()) || live.grok;
   if (id === "github") return Boolean(keys.github?.trim()) || live.github;
   if (id === "gpt") {
