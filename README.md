@@ -77,6 +77,8 @@ The MCP endpoint also exposes the asynchronous `MAXIMALIST_RECONSTRUCTED` workfl
 
 Set `FUSION_WORKER_BASE` to the worker's loopback origin (default `http://127.0.0.1:8157`). Non-loopback origins and caller-supplied worker addresses are rejected.
 
+In the private edition, `SWARM_SESSION_SEATS` (for example `gpt,grok`) answers those council seats on CLI OAuth logins through the worker's `POST /session/complete`. GPT runs through the Codex CLI's ChatGPT login and Grok through the Grok CLI's login, with the same binary, login and lockdown as the worker's session seats. No metered provider API or browser-held key is used for those seats. The public edition ignores the setting.
+
 ### Recovered Echo Swarm Brain
 
 The HAMMER-recovered sovereign brain is preserved under [`systems/echo_swarm_brain`](systems/echo_swarm_brain) and exposed as a separate fixed-loopback MCP family:
