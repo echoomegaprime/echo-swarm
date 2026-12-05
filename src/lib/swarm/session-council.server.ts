@@ -19,8 +19,9 @@ export const SESSION_SEAT_CLI = {
 
 type SessionSeatId = keyof typeof SESSION_SEAT_CLI;
 
-// A CLI call can take minutes (the worker's own deadline is shorter); leave room for it to answer first.
-const SESSION_TIMEOUT_MS = 480_000;
+// Outlast the worker so it always answers first: up to 90 s queued for the CLI's council slot, plus the CLI
+// deadline (MAXIMALIST_SESSION_TIMEOUT_SECONDS, default 420 s), plus a margin.
+const SESSION_TIMEOUT_MS = 540_000;
 const MAX_RESPONSE_CHARS = 400_000;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
