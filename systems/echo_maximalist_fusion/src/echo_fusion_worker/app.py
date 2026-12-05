@@ -19,7 +19,7 @@ import sys
 from typing import Any
 
 from echo_fusion.schemas import Budget, RunState
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -54,6 +54,16 @@ class RunRequest(BaseModel):
 
 class ResumeRequest(BaseModel):
     run_id: str = Field(min_length=1)
+
+
+class SessionCompleteRequest(BaseModel):
+    """One swarm-council reply through a subscription-CLI seat (Codex, Grok, ... on their OAuth logins)."""
+
+    cli: str = Field(min_length=1, max_length=16)
+    model: str = Field(min_length=1, max_length=200)
+    system: str = Field(default="", max_length=60_000)
+    messages: list[dict[str, Any]] = Field(min_length=1, max_length=64)
+    max_output_tokens: int = Field(default=2048, ge=64, le=8192)
 
 
 def create_app(
@@ -301,6 +311,29 @@ def create_app(
         return JSONResponse(
             status_code=202, content={"run_id": rid, "phase": "resuming"}
         )
+
+    @app.post("/session/complete")
+    async def session_complete(req: SessionCompleteRequest, http_request: Request) -> dict:
+        """Council seats on subscription CLIs: same binary, login and lockdown as the run's session seats.
+
+        404 when this worker has no session seats or does not enable that CLI; 400 for a malformed
+        conversation. An unseated model answers as the CLI's first seat model (model_fallback). A CLI failure,
+        a busy seat, or a caller that disconnected while queued is a 200 with ok=false: the council skips one seat.
+        """
+        complete = getattr(engine, "session_complete", None)
+        if not callable(complete):
+            raise HTTPException(status_code=404, detail="subscription-CLI session seats are not enabled")
+        try:
+            result = await complete(cli=req.cli, model=req.model, system=req.system, messages=req.messages,
+                                    max_output_tokens=req.max_output_tokens,
+                                    is_cancelled=http_request.is_disconnected)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)[:300]) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)[:300]) from exc
+        log.info("session.complete cli=%s model=%s ok=%s latency_ms=%s", req.cli, req.model,
+                 result.get("ok"), result.get("latency_ms"))
+        return result
 
     @app.post("/selftest")
     async def selftest() -> dict:

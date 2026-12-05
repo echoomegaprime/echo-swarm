@@ -62,6 +62,28 @@ Gemini is therefore never part of `1` / `default`. When it is named, every call 
 API-key setting the seat is recorded as failed and the CLI is not started. Check the CLI's login
 before naming it.
 
+## Council calls (`POST /session/complete`)
+
+The swarm app's council seats (GPT, Grok, and Claude or Gemini once their CLIs answer on FORGE) call the worker
+instead of a metered provider API. The Commander's rule (2026-12-04): GPT, Claude, Gemini and Grok run on CLI
+OAuth logins.
+
+- Body: `{cli, model, system, messages: [{role: user|assistant, content}], max_output_tokens}` (64-8192).
+- The call goes through the same registered session adapter as a run seat: same binary, login, child-environment
+  allowlist, lockdown flags and deadline. The prompt is the system text plus the conversation in order; a
+  council reply is prose, so the Trinity JSON instruction is not added.
+- Length: `max_output_tokens` becomes a word hint ("Aim for under N words", about 3/4 of the tokens). The run
+  seats' tight word cap does not apply, and the seat fails only above a 32,768-token envelope: a council call
+  has no run budget to protect, and Codex may report reasoning tokens as output.
+- `model` should be one of that CLI's seat models (`MAXIMALIST_SESSION_MODELS`) or its roster Trinity judges.
+  Any other pick answers as the CLI's first seat model, with `model_fallback: true` and `requested_model`.
+- One council call per CLI at a time, on a gate separate from run seats; with Gemini off the worst case is
+  2 CLIs x (2 run + 1 council) processes, inside the memory sizing above. A caller waits at most 90 s for its
+  turn, then gets `ok: false` "busy". A caller that disconnected while queued starts no CLI.
+- 404: no session seats, or the CLI is not enabled. 400: malformed conversation. A CLI failure (usage limit,
+  timeout, overrun), a busy seat or a gone caller is 200 with `ok: false`, so the council skips one seat.
+- The worker binds 127.0.0.1; the only callers are the gate and the swarm app on the same host.
+
 ## Child environment (allowlist)
 
 A CLI child gets only the operating-system basics (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`,
