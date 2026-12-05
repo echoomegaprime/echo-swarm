@@ -291,6 +291,16 @@ class PortableCoreEngine:
         if selected_fallback_config:
             self.providers.load_fallback_config(selected_fallback_config)
 
+    async def session_complete(self, *, cli: str, model: str, system: str, messages: list[dict[str, Any]],
+                               max_output_tokens: int, is_cancelled: Any = None) -> dict[str, Any]:
+        """A swarm-council reply through this worker's subscription-CLI seats (see SessionSeatPlan)."""
+        if self.session_seats is None:
+            raise LookupError("subscription-CLI session seats are not enabled on this worker")
+        return await self.session_seats.council_complete(
+            self.providers, cli=cli, model=model, system=system, messages=messages,
+            max_output_tokens=max_output_tokens, is_cancelled=is_cancelled,
+        )
+
     @property
     def metadata(self) -> dict[str, Any]:
         session = {"session_seats": self.session_seats.describe()} if self.session_seats else {}
@@ -309,6 +319,9 @@ class PortableCoreEngine:
             ),
             "fleet_roster_age_hours": (
                 round(self.fleet_roster.age_seconds() / 3600, 2) if self.fleet_roster else None
+            ),
+            "trinity_backups": (
+                [lane["ref"] for lane in self.fleet_roster.judge_backups()] if self.fleet_roster else []
             ),
             "trinity_separate": True,
             "routing_policy": self.routing_policy,

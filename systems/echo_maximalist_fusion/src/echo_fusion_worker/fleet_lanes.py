@@ -32,7 +32,7 @@ import httpx
 from maximalist_reconstructed import CostTable, ProviderRegistry
 from maximalist_reconstructed.config import ROLE_FAMILIES, SeatConfig, SeatRegistry
 from maximalist_reconstructed.control import PricingRate
-from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest
+from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest, ProviderTarget
 
 from .session_seats import (
     SESSION_METERING,
@@ -362,6 +362,35 @@ def judge_canary_error(body: dict[str, Any], provider: str, model: str, cap: int
     return None
 
 
+TRINITY_CUT_OFF_FINISH = frozenset({"length", "max_tokens"})
+
+
+def trinity_verdict_error(text: str) -> str | None:
+    """Why the core would drop this Trinity reply from fusion, or None when it keeps it.
+
+    Mirrors ``maximalist_reconstructed.fusion.FusionEngine._parse_candidate_mapping`` (core 0.5.3): strip a
+    code fence, parse the JSON, else the outermost ``{...}`` slice; the value must be an object with a
+    non-empty ``answer``. The core drops a reply that fails this silently (echo-swarm#27), so the worker
+    fails the call instead: the ledger counts it and the judge's backup answers in its place.
+    """
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", str(text).strip(), flags=re.IGNORECASE)
+    try:
+        value = json.loads(cleaned)
+    except ValueError:
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start < 0 or end <= start:
+            return "verdict is not JSON (cut off or prose)"
+        try:
+            value = json.loads(cleaned[start:end + 1])
+        except ValueError:
+            return "verdict JSON does not parse (cut off or malformed)"
+    if not isinstance(value, dict):
+        return "verdict is not a JSON object"
+    if not str(value.get("answer", "")).strip():
+        return "verdict JSON has no answer"
+    return None
+
+
 def honors_token_cap(body: dict[str, Any], cap: int, *, slack: int = 32) -> bool:
     """The core reserves ``max_output_tokens`` per call and aborts the run on overrun, so a lane
     whose reported completion (e.g. uncapped reasoning tokens) exceeds the cap cannot be seated."""
@@ -439,6 +468,7 @@ class FleetRoster:
     trinity: list[str]
     planner: str
     path: str = ""
+    pins: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "FleetRoster":
@@ -454,7 +484,8 @@ class FleetRoster:
         planner = str(data.get("planner") or "")
         if len(trinity) != 3 or not set(trinity) <= refs or planner not in refs:
             raise ValueError("fleet roster trinity/planner must reference roster lanes")
-        return cls(float(data["generated_at"]), lanes, trinity, planner, str(target))
+        pins = [str(item) for item in data.get("trinity_pins") or []]
+        return cls(float(data["generated_at"]), lanes, trinity, planner, str(target), pins)
 
     def age_seconds(self, now: float | None = None) -> float:
         return max(0.0, (now or time.time()) - self.generated_at)
@@ -468,6 +499,17 @@ class FleetRoster:
 
     def families(self) -> list[str]:
         return sorted({lane["family"] for lane in self.lanes})
+
+    def judge_backups(self) -> list[dict[str, Any]]:
+        """Judge-canary-verified lanes that are not seated in the Trinity, ladder order first.
+
+        They answer a Trinity call when a seated judge fails or returns a verdict the core would drop. Only
+        lanes that passed the judge canary (``judge_verified`` is True) qualify, so a backup meets the same
+        bar as a seated judge."""
+        seated = set(self.trinity)
+        verified = [lane for lane in self.lanes if lane.get("judge_verified") is True and lane["ref"] not in seated]
+        rank = {ref: index for index, ref in enumerate(self.pins)}
+        return sorted(verified, key=lambda lane: (rank.get(lane["ref"], len(rank)), -lane_strength(lane)))
 
     def cost_table(self) -> CostTable:
         rates = [PricingRate(provider=FLEET_PROVIDER, model=lane["ref"],
@@ -514,6 +556,11 @@ class FleetGateAdapter:
         mismatch = served_mismatch(body, provider, model)
         if mismatch:
             raise ProviderError(f"fleet lane {provider}/{model} {mismatch}", retryable=False)
+        finish = str(body.get("finish_reason") or "").lower()
+        if trinity and finish in TRINITY_CUT_OFF_FINISH:
+            raise ProviderError(f"fleet lane {provider}/{model} Trinity verdict cut off at the "
+                                f"{int(request.max_output_tokens)}-token reserve (finish_reason={finish})",
+                                retryable=False)
         text = body.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ProviderError(f"fleet lane {provider}/{model} returned no text")
@@ -591,11 +638,54 @@ def fleet_registry(roster: FleetRoster, seat_count: int = SEAT_COUNT) -> SeatReg
 
 
 class FleetProviderRegistry(ProviderRegistry):
-    """Registry that widens the reserved output envelope for lanes listed in ``_OUTPUT_FLOOR_RULES``."""
+    """Registry that widens the reserved output envelope for lanes listed in ``_OUTPUT_FLOOR_RULES``,
+    backs every Trinity judge with the roster's verified backup judges, and fails a Trinity reply the core
+    would drop (echo-swarm#27)."""
+
+    def __init__(self, roster: FleetRoster | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.roster = roster
 
     def fallback_targets_for(self, request: ProviderRequest) -> list[Any]:
+        if request.phase == "trinity":
+            return self.judge_backup_targets(request)
         # A failed subscription-CLI seat stays failed: no configured fallback may answer in its place.
         return [] if is_session_provider(request.provider) else super().fallback_targets_for(request)
+
+    def judge_backup_targets(self, request: ProviderRequest) -> list[ProviderTarget]:
+        """Backups for a failed judge: same family first, then families not seated, then the rest.
+
+        The core tries them in order once the judge's own attempts fail, and records each switch in the
+        run's ``fallback_events``. A backup never backs itself up."""
+        if self.roster is None:
+            return []
+        provider = request.provider.strip().lower()
+        failing = request.model if provider == FLEET_PROVIDER else lane_ref(provider, request.model)
+        failing_lane = self.roster.lane(failing)
+        family = failing_lane["family"] if failing_lane else None
+        seated = {lane["family"] for ref in self.roster.trinity if (lane := self.roster.lane(ref))}
+        backups = [lane for lane in self.roster.judge_backups() if lane["ref"] != failing]
+        backups.sort(key=lambda lane: (lane["family"] != family, lane["family"] in seated))
+        targets: list[ProviderTarget] = []
+        for lane in backups:
+            lane_provider = str(lane["provider"]).strip().lower()
+            if is_session_provider(lane_provider):
+                if lane_provider in self.registered_names:
+                    targets.append(ProviderTarget(lane_provider, str(lane["model"])))
+            else:
+                targets.append(ProviderTarget(FLEET_PROVIDER, str(lane["ref"])))
+        return targets
+
+    async def invoke(self, adapter: Any, request: ProviderRequest) -> Any:  # type: ignore[override]
+        output = await adapter.complete(request)
+        if request.phase == "trinity":
+            text = output.text if isinstance(output, ProviderCompletion) else str(output)
+            reason = trinity_verdict_error(text)
+            if reason:
+                print(f"WARNING Trinity judge {request.provider}/{request.model} seat {request.seat_id}: {reason}; "
+                      "trying its backup judge", file=sys.stderr, flush=True)
+                raise ProviderError(f"Trinity judge {request.provider}/{request.model}: {reason}", retryable=False)
+        return output
 
     def prepare(self, request: ProviderRequest, **kwargs: Any) -> tuple[Any, ProviderRequest]:
         adapter, resolved = super().prepare(request, **kwargs)
@@ -619,7 +709,7 @@ class FleetProviderRegistry(ProviderRegistry):
 
 
 def build_fleet_providers(roster: FleetRoster) -> ProviderRegistry:
-    providers = FleetProviderRegistry()
+    providers = FleetProviderRegistry(roster)
     providers.register(FLEET_PROVIDER, FleetGateAdapter(roster))
     return providers
 
