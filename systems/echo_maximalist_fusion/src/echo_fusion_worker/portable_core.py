@@ -21,7 +21,6 @@ from maximalist_reconstructed import (
     DeterministicFakeProvider,
     EchoSDKCapabilityAdapter,
     FusionEngine,
-    JsonFileMemoryAdapter,
     JsonFilePerformanceAdapter,
     JsonRunStateStore,
     ProviderRegistry,
@@ -34,13 +33,14 @@ from maximalist_reconstructed import (
 )
 from maximalist_reconstructed.providers import HTTPJSONTransport
 
+from .context_budget import BoundedMemoryAdapter, bound_capability_catalog
 from .factory import register_profile
 
 CORE_PROFILE = "MAXIMALIST_RECONSTRUCTED"
 CORE_VERSION = "0.5.3"
 CORE_SHA = "de84ad35d6cc9a9140c6c0448ad1ba700c0a2b4f"
 HISTORICAL_PARITY = False
-SUPPORTED_RUNTIMES = frozenset({"anvil_live", "deterministic_test"})
+SUPPORTED_RUNTIMES = frozenset({"anvil_live", "fleet_live", "deterministic_test"})
 SUPPORTED_ROUTING_POLICIES = frozenset(
     {
         "full_40",
@@ -144,7 +144,8 @@ class PortableCoreEngine:
             )
         self.runtime = runtime
         self.state_store = JsonRunStateStore(state_dir)
-        self.memory = JsonFileMemoryAdapter(memory_file or Path(state_dir) / "memory.json")
+        # Memories ride on every seat call; the worker bounds how many (context_budget).
+        self.memory = BoundedMemoryAdapter(memory_file or Path(state_dir) / "memory.json")
         self.performance = JsonFilePerformanceAdapter(
             performance_file or Path(state_dir) / "performance.json"
         )
@@ -173,7 +174,8 @@ class PortableCoreEngine:
             else os.environ.get("MAXIMALIST_FALLBACK_CONFIG", "").strip()
         )
         self.explicit_fallback_configured = bool(selected_fallback_config)
-        self.capability_catalog = CapabilityCatalog.load()
+        # Capability payloads also ride on every seat call; lower each payload bound (context_budget).
+        self.capability_catalog = bound_capability_catalog(CapabilityCatalog.load())
         selected_profile = (
             capability_profile
             or os.environ.get("MAXIMALIST_CAPABILITY_PROFILE", "").strip()
@@ -238,12 +240,72 @@ class PortableCoreEngine:
                 adapter=sdk_adapter,
                 max_calls=capability_limit,
             )
+        self.fleet_roster = None
+        self.session_seats = None
+        from .session_seats import SESSION_SEATS_ENV, SessionSeatPlan, requested_session_clis
+
+        if runtime != "fleet_live" and requested_session_clis():
+            raise ValueError(f"{SESSION_SEATS_ENV} is only supported with MAXIMALIST_RUNTIME=fleet_live")
+        if runtime == "fleet_live":
+            # Heterogeneous roster over gate-brokered lanes (see fleet_lanes). The ANVIL
+            # adapter built above is discarded; capabilities and memory are shared.
+            from .fleet_lanes import FleetRoster, build_fleet_providers, fleet_registry
+
+            self.fleet_roster = FleetRoster.load()
+            self.registry = fleet_registry(self.fleet_roster)
+            self.providers = build_fleet_providers(self.fleet_roster)
+            self.costs = self.fleet_roster.cost_table()
+            # Opt-in subscription-CLI seats (see session_seats). Unset = today's fleet_gate-only layout.
+            self.session_seats = SessionSeatPlan.from_env(
+                state_dir=state_dir,
+                request_timeout_seconds=self._positive_float(
+                    os.environ.get("MAXIMALIST_REQUEST_TIMEOUT_SECONDS"), 180.0, 900.0
+                ),
+            )
+            if self.session_seats is not None:
+                self.registry = self.session_seats.mix_into(self.registry)
+                self.session_seats.register(self.providers, self.costs)
+                self.session_seats.check_output_budget(
+                    self.registry,
+                    per_call_cap=self._positive_int(
+                        os.environ.get("MAXIMALIST_MAX_OUTPUT_PER_CALL"), 1024, 4096
+                    ),
+                    max_output_tokens=self._positive_int(
+                        os.environ.get("MAXIMALIST_MAX_OUTPUT_TOKENS"), 100_000, 250_000
+                    ),
+                )
+            # Roster Trinity judges answered by a subscription CLI need that CLI registered; refuse to start
+            # rather than lose the judge on every fusion pass.
+            from .session_seats import is_session_provider
+
+            judges = [seat for seat in self.registry.trinity if is_session_provider(seat.provider)]
+            enabled = set(self.session_seats.provider_names) if self.session_seats is not None else set()
+            missing = [f"{seat.provider}::{seat.model}" for seat in judges if seat.provider not in enabled]
+            if missing:
+                raise ValueError(
+                    f"roster Trinity judges {missing} run on subscription CLIs that {SESSION_SEATS_ENV} does "
+                    f"not enable; add their CLIs (e.g. codex) to {SESSION_SEATS_ENV}"
+                )
+            if self.session_seats is not None:
+                self.session_seats.judges = tuple(f"{seat.provider}::{seat.model}" for seat in judges)
         if selected_fallback_config:
             self.providers.load_fallback_config(selected_fallback_config)
 
+    async def session_complete(self, *, cli: str, model: str, system: str, messages: list[dict[str, Any]],
+                               max_output_tokens: int, is_cancelled: Any = None) -> dict[str, Any]:
+        """A swarm-council reply through this worker's subscription-CLI seats (see SessionSeatPlan)."""
+        if self.session_seats is None:
+            raise LookupError("subscription-CLI session seats are not enabled on this worker")
+        return await self.session_seats.council_complete(
+            self.providers, cli=cli, model=model, system=system, messages=messages,
+            max_output_tokens=max_output_tokens, is_cancelled=is_cancelled,
+        )
+
     @property
     def metadata(self) -> dict[str, Any]:
+        session = {"session_seats": self.session_seats.describe()} if self.session_seats else {}
         return {
+            **session,
             "profile": CORE_PROFILE,
             "historical_parity": HISTORICAL_PARITY,
             "core_version": CORE_VERSION,
@@ -251,6 +313,16 @@ class PortableCoreEngine:
             "provider_mode": self.provider_mode,
             "runtime": self.runtime,
             "configured_seat_count": len(self.registry.seats),
+            "seat_distinct_models": len({seat.model for seat in self.registry.seats}),
+            "seat_model_families": len(
+                {seat.provider_family or seat.provider for seat in self.registry.seats}
+            ),
+            "fleet_roster_age_hours": (
+                round(self.fleet_roster.age_seconds() / 3600, 2) if self.fleet_roster else None
+            ),
+            "trinity_backups": (
+                [lane["ref"] for lane in self.fleet_roster.judge_backups()] if self.fleet_roster else []
+            ),
             "trinity_separate": True,
             "routing_policy": self.routing_policy,
             "routing_max_seats": self.routing_max_seats,
@@ -348,6 +420,14 @@ class PortableCoreEngine:
             default_provider_concurrency=self._positive_int(
                 os.environ.get("MAXIMALIST_PROVIDER_CONCURRENCY"), 1, 4
             ),
+            provider_concurrency=(
+                {
+                    "fleet_gate": self._positive_int(os.environ.get("MAXIMALIST_FLEET_CONCURRENCY"), 8, 16),
+                    **(self.session_seats.provider_concurrency() if self.session_seats else {}),
+                }
+                if self.runtime == "fleet_live"
+                else {}
+            ),
             require_pricing=self.provider_mode != "deterministic_test",
         )
 
@@ -430,7 +510,7 @@ def _build_portable_engine(cfg: dict[str, Any]) -> PortableCoreEngine:
     runtime = os.environ.get("MAXIMALIST_RUNTIME", "").strip()
     if not runtime:
         raise RuntimeError(
-            "MAXIMALIST_RUNTIME is required for reconstructed_v05; choose anvil_live or deterministic_test"
+            "MAXIMALIST_RUNTIME is required for reconstructed_v05; choose anvil_live, fleet_live or deterministic_test"
         )
     state_dir = os.environ.get("MAXIMALIST_STATE_DIR", "runtime/maximalist-reconstructed-v05")
     memory_file = os.environ.get("MAXIMALIST_MEMORY_FILE", "").strip() or None
