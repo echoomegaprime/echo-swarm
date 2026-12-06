@@ -18,6 +18,7 @@ import {
   PRIVATE_OAUTH_EDITION,
   REMOTE_PROVIDER_SECRET_FIELDS,
 } from "./edition";
+import { CATALOG_GENERATION, reconcileSavedPicks } from "./picks-migration";
 
 function persistableKeys(keys: ProviderKeys): ProviderKeys {
   if (!PRIVATE_OAUTH_EDITION) return keys;
@@ -51,6 +52,8 @@ interface SwarmState {
   keys: ProviderKeys;
   auth: AuthModes;
   picks: Picks;
+  /** Catalog generation the saved picks belong to (see picks-migration.ts). */
+  catalogGeneration: string;
   live: FleetLive;
   host: ModelId;
   seats: ModelId[];
@@ -108,6 +111,7 @@ export const useSwarm = create<SwarmState>()(
         keys: {},
         auth: { ...DEFAULT_AUTH },
         picks: {},
+        catalogGeneration: CATALOG_GENERATION,
         live: { grok: false, github: false, forge: false, temper: false, env: {} },
         host: "grok",
         seats: [...DEFAULT_SEATS],
@@ -252,6 +256,7 @@ export const useSwarm = create<SwarmState>()(
         keys: persistableKeys(s.keys),
         auth: s.auth,
         picks: s.picks,
+        catalogGeneration: s.catalogGeneration,
         host: s.host,
         seats: s.seats,
         mode: s.mode,
@@ -266,6 +271,7 @@ export const useSwarm = create<SwarmState>()(
         return {
           ...current,
           ...saved,
+          ...reconcileSavedPicks(saved),
           keys: persistableKeys(saved.keys ?? {}),
         };
       },
