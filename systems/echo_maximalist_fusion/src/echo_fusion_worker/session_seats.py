@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -63,6 +64,7 @@ SESSION_OUTPUT_ENV = "MAXIMALIST_SESSION_OUTPUT_TOKENS"
 # so the envelope needs headroom far above the visible answer. The answer itself stays at SESSION_ANSWER_WORDS.
 SESSION_OUTPUT_CEILING = 8192
 SESSION_ANSWER_WORDS = 512
+TRINITY_ANSWER_WORDS = 1024
 # Per CLI: MAXIMALIST_SESSION_<CLI>_BIN (absolute path of the executable) and MAXIMALIST_SESSION_<CLI>_HOME
 # (absolute path of that CLI's own login/config directory, passed to the child as CLI_HOME_VARIABLE[cli]).
 SESSION_BIN_ENV = "MAXIMALIST_SESSION_{cli}_BIN"
@@ -437,8 +439,12 @@ COPILOT_LOCKDOWN = (
     "--disable-builtin-mcps",
     "--no-ask-user",
     "--no-remote",
+    "--no-remote-export",
     "--no-auto-update",
 )
+# The one tool the allowlist exposes; it only announces intent and touches nothing.
+COPILOT_INERT_TOOLS = frozenset({"report_intent"})
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -449,6 +455,9 @@ class CopilotSessionAdapter(HostSessionAdapter):
     Copilot reads a non-interactive prompt from stdin. Output is JSONL; the answer is the last assistant message."""
 
     command: str = "copilot"
+    # Copilot keeps every session (prompt included) under <COPILOT_HOME>/session-state/<id>; each call names its
+    # session id and removes that folder afterwards, so seat evidence does not pile up on the host disk.
+    state_home: Path | None = None
 
     async def probe(self, model: str) -> bool:
         # ``copilot version`` spends no credits; a prompt-based probe would bill every probe interval. A lost
@@ -465,15 +474,20 @@ class CopilotSessionAdapter(HostSessionAdapter):
 
     async def complete(self, request: ProviderRequest) -> ProviderCompletion:
         model = self._model_argument(request.model)
-        arguments = ["--output-format", "json", *COPILOT_LOCKDOWN]
+        session_id = str(uuid.uuid4())
+        arguments = ["--output-format", "json", "--session-id", session_id, *COPILOT_LOCKDOWN]
         if model is not None:
             arguments.extend(("--model", model))
-        result = await self.runner.run(
-            self.command, arguments, input_text=request.prompt, working_directory=self.working_directory
-        )
+        try:
+            result = await self.runner.run(
+                self.command, arguments, input_text=request.prompt, working_directory=self.working_directory
+            )
+        finally:
+            home = self.state_home if self.state_home is not None else Path.home() / ".copilot"
+            shutil.rmtree(Path(home) / "session-state" / session_id, ignore_errors=True)
         if result.return_code != 0:
             raise self._failure(result)
-        text, answered_as, output_tokens, ran_tool = "", None, 0, False
+        text, answered_as, output_tokens, ran_tool, nano_aiu = "", None, 0, False, None
         for line in result.stdout.splitlines():
             try:
                 event = json.loads(line)
@@ -483,8 +497,10 @@ class CopilotSessionAdapter(HostSessionAdapter):
                 continue
             kind = str(event.get("type", ""))
             data = event.get("data") if isinstance(event.get("data"), dict) else {}
-            if kind.startswith("tool.execution"):
+            if kind == "tool.execution_start" and str(data.get("toolName", "")) not in COPILOT_INERT_TOOLS:
                 ran_tool = True
+            elif kind == "session.usage_checkpoint" and isinstance(data.get("totalNanoAiu"), int):
+                nano_aiu = data["totalNanoAiu"]
             elif kind == "assistant.message":
                 text = str(data.get("content") or "")
                 answered_as = data.get("model") or answered_as
@@ -500,6 +516,10 @@ class CopilotSessionAdapter(HostSessionAdapter):
         if model is not None and answered_as and str(answered_as) != model:
             raise ProviderError(f"Copilot host session answered as {answered_as}, not the requested {model}")
         self.last_usage = {"output_tokens": output_tokens}
+        if nano_aiu is not None:
+            # GitHub Copilot AI credits (1 AIU = 1 credit = $0.01) bill outside the run's cost cap; log them.
+            self.last_usage["copilot_nano_aiu"] = nano_aiu
+            _LOG.info("copilot.usage model=%s ai_credits=%.4f", answered_as or model, nano_aiu / 1e9)
         return self._completion(text, {"output_tokens": output_tokens}, "copilot_session")
 
 
@@ -662,7 +682,9 @@ class SessionSeatAdapter:
             trinity = request.phase == "trinity"
             prompt = request.prompt + (TRINITY_JSON_INSTRUCTION if trinity else "")
             # A wider envelope buys thinking headroom, not a longer answer: run seats stay at 512 words.
-            words = max(120, cap // 4) if trinity else max(120, min(cap // 4, SESSION_ANSWER_WORDS))
+            # A session judge reserves max(session floor, Trinity reserve), so its cap can be 6144; its verdict
+            # stays at the 1024 words it was asked for at the 4096 Trinity reserve.
+            words = max(120, min(cap // 4, TRINITY_ANSWER_WORDS if trinity else SESSION_ANSWER_WORDS))
             prompt = f"{prompt}\n\nKeep the entire response under {words} words."
         try:
             completion = await self.inner.complete(replace(request, prompt=prompt))

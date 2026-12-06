@@ -1127,3 +1127,58 @@ def test_copilot_seats_take_the_family_of_their_model_and_no_github_token(tmp_pa
                         MAXIMALIST_SESSION_MODELS="copilot=gemini-4-neon,mai-code-2").registry
     families = {(seat.model, seat.provider_family) for seat in registry.seats if seat.provider == "copilot_session"}
     assert families == {("gemini-4-neon", "google"), ("mai-code-2", "microsoft")}
+
+
+# ------------------------------------------------------------------ review fixes (2026-12-05)
+def test_trinity_hint_stays_1024_words_when_the_session_envelope_is_6144() -> None:
+    # prepare() gives a session judge max(session floor, Trinity reserve) = 6144 in production.
+    inner = _Inner()
+    asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "opus", cap=6144,
+                                                                        phase="trinity")))
+    assert inner.requests[0].prompt.endswith("Keep the entire response under 1024 words.")
+
+
+class _SessionDirRunner(FakeRunner):
+    """Creates the session folder Copilot would write for --session-id, then answers."""
+
+    def __init__(self, result, state_home: Path) -> None:
+        super().__init__(result)
+        self.state_home = state_home
+
+    async def run(self, executable, arguments, *, input_text, working_directory):
+        session = arguments[arguments.index("--session-id") + 1]
+        folder = self.state_home / "session-state" / session
+        folder.mkdir(parents=True)
+        (folder / "events.jsonl").write_text(input_text, encoding="utf-8")
+        return await super().run(executable, arguments, input_text=input_text, working_directory=working_directory)
+
+
+def test_copilot_removes_its_session_folder_and_records_ai_credits(tmp_path: Path) -> None:
+    from echo_fusion_worker.session_seats import CopilotSessionAdapter
+
+    home = tmp_path / "copilot-home"
+    (home / "session-state" / "someone-else").mkdir(parents=True)
+    stdout = COPILOT_OK + _copilot_jsonl({"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 5726400000}})
+    runner = _SessionDirRunner(SessionCommandResult(0, stdout, ""), home)
+    adapter = CopilotSessionAdapter(working_directory=tmp_path / "w", runner=runner, state_home=home)
+    asyncio.run(adapter.complete(_request("copilot_session", "gemini-4-neon", prompt="evidence")))
+    arguments = runner.calls[0]["arguments"]
+    assert "--no-remote-export" in arguments
+    assert [p.name for p in (home / "session-state").iterdir()] == ["someone-else"]  # only its own folder goes
+    assert adapter.last_usage["copilot_nano_aiu"] == 5726400000
+    failing = _SessionDirRunner(SessionCommandResult(1, "", "boom"), home)
+    with pytest.raises(ProviderError):
+        asyncio.run(CopilotSessionAdapter(working_directory=tmp_path / "w", runner=failing, state_home=home).complete(
+            _request("copilot_session", "gemini-4-neon")))
+    assert [p.name for p in (home / "session-state").iterdir()] == ["someone-else"]
+
+
+def test_copilot_inert_report_intent_tool_does_not_fail_the_seat(tmp_path: Path) -> None:
+    from echo_fusion_worker.session_seats import CopilotSessionAdapter
+
+    stdout = _copilot_jsonl({"type": "tool.execution_start", "data": {"toolName": "report_intent"}},
+                            {"type": "tool.execution_complete", "data": {"success": True}},
+                            _copilot_message("answer", "mai-code-2", 12))
+    completion = asyncio.run(CopilotSessionAdapter(working_directory=tmp_path, runner=FakeRunner(
+        SessionCommandResult(0, stdout, ""))).complete(_request("copilot_session", "mai-code-2")))
+    assert completion.text == "answer"
