@@ -194,3 +194,26 @@ test("a non-loopback worker base is refused", async (t) => {
   assert.equal(reply.ok, false);
   assert.match(reply.error, /loopback/);
 });
+
+// Commander 2026-12-05: Google retired the Gemini CLI's personal login (UNSUPPORTED_CLIENT); Copilot CLI is back on
+// and serves Gemini 4. The Gemini seat answers through the worker's locked-down Copilot CLI session.
+test("the Gemini seat answers through the worker's Copilot CLI session with its picked Gemini 4 model", async (t) => {
+  const worker = await startWorker(t, (body) => ({
+    status: 200,
+    payload: { ok: true, cli: body.cli, model: body.model, text: `${body.model} via ${body.cli}`, latency_ms: 5 },
+  }));
+  setEnv(t, {
+    ECHO_SWARM_EDITION: "private-oauth",
+    FUSION_WORKER_BASE: worker.base,
+    SWARM_SESSION_SEATS: "gpt,grok,claude,gemini",
+  });
+  const { engine, council } = await loadModules(t);
+  assert.equal(council.SESSION_SEAT_CLI.gemini, "copilot");
+  assert.equal(council.sessionSeatIds().has("gemini"), true);
+  const result = await engine.runSwarm(turn(["gemini"], { gemini: "gemini-4-carbon" }));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(worker.calls.length, 1);
+  assert.equal(worker.calls[0].body.cli, "copilot");
+  assert.equal(worker.calls[0].body.model, "gemini-4-carbon");
+  assert.match(result.turns.map((turn) => turn.content).join("\n"), /gemini-4-carbon via copilot/);
+});
