@@ -17,12 +17,12 @@ Swarm-side health validation, which has not been tested against the new block.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MAXIMALIST_SESSION_SEATS` | unset (off) | `1` / `default` seats `codex,claude,grok`. A list such as `codex,grok` seats exactly those. `gemini` is seated only when named. Only valid with `MAXIMALIST_RUNTIME=fleet_live`. |
+| `MAXIMALIST_SESSION_SEATS` | unset (off) | `1` / `default` seats `codex,claude,grok`. A list such as `codex,grok` seats exactly those. `gemini` and `copilot` are seated only when named. Only valid with `MAXIMALIST_RUNTIME=fleet_live`. |
 | `MAXIMALIST_SESSION_SEATS_PER_CLI` | 4 (1-10) | Seats each CLI takes out of the 40. |
 | `MAXIMALIST_SESSION_CONCURRENCY` | 2 (1-4) | Calls in flight per CLI. |
 | `MAXIMALIST_SESSION_MODELS` | `codex=session-default;claude=sonnet;grok=grok-4.7-build-fast,grok-4.6;gemini=session-default` | Models per CLI; a CLI's seats cycle through its list. `session-default` passes no model flag. |
 | `MAXIMALIST_SESSION_TIMEOUT_SECONDS` | 420 | Per-call deadline; always kept 5 s inside `MAXIMALIST_REQUEST_TIMEOUT_SECONDS`. |
-| `MAXIMALIST_SESSION_OUTPUT_TOKENS` | 2048 (0-4096) | Output envelope reserved per session call. `0` keeps the run's per-call cap. |
+| `MAXIMALIST_SESSION_OUTPUT_TOKENS` | 2048 (0-8192) | Output envelope reserved per session call. `0` keeps the run's per-call cap. Claude Code counts hidden thinking here, so production reserves 6144; run seats are still asked for at most 512 words. |
 | `MAXIMALIST_SESSION_<CLI>_BIN` | the CLI name on `PATH` | Absolute path of that CLI's executable, e.g. `MAXIMALIST_SESSION_GROK_BIN`. |
 | `MAXIMALIST_SESSION_<CLI>_HOME` | unset | Absolute path of that CLI's own login directory, passed to it as `CODEX_HOME`, `CLAUDE_CONFIG_DIR` or `GROK_HOME`. |
 
@@ -30,7 +30,7 @@ Trinity and planner seats stay on `fleet_gate`.
 
 ## What keeps one CLI from affecting the rest
 
-- **One provider name per CLI** (`codex_session`, `claude_session`, `grok_session`, `gemini_session`).
+- **One provider name per CLI** (`codex_session`, `claude_session`, `grok_session`, `gemini_session`, `copilot_session`).
   The core's circuit breaker (2 consecutive failures, 60 s) and its concurrency limit are keyed on the
   provider name, so a usage limit on Codex opens only the Codex circuit.
 - **A failed session seat is recorded as failed.** No configured fallback (`MAXIMALIST_FALLBACK_CONFIG`)
@@ -53,6 +53,17 @@ input-token observation: a CLI reports the tokens of its own harness, which the 
 
 Zero marginal cost is not unlimited. Each subscription has usage windows, and Claude session seats
 draw on the same Max pool as the `anthropic` Trinity lanes.
+
+## Copilot CLI seats (AI credits)
+
+`copilot` seats run GitHub Copilot CLI on the host's stored GitHub login (`COPILOT_HOME` is the only extra variable; `GH_TOKEN`, `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN` never reach the child). Unlike the other CLIs, each call draws GitHub Copilot AI credits ($0.01 each); measured on 2026-12-05: about 0.1 credit for a short MAI Code 2 prompt, and up to about 6 credits for an earlier small probe. GitHub bills these; the run's $5 cap does not see them.
+
+- Seats take the family of their model: `gemini-*` google, `mai-*` microsoft, `claude*` anthropic, `gpt*` openai, `grok*` xai.
+- The prompt goes on stdin (no `-p`): seat prompts exceed Linux's 128 KiB single-argument limit.
+- Lockdown: `--available-tools=report_intent` plus `--deny-tool=shell|write|url`, no custom instructions, no built-in MCP servers, no remote, no auto-update. An empty `--available-tools=` leaves every tool on: the FORGE canary read `../secret.txt` with it. A `tool.execution_start` for any tool other than the inert `report_intent` fails the seat.
+- Each call names its `--session-id` and deletes that folder under `<COPILOT_HOME>/session-state/` afterwards (success or failure); the call's credit total (`session.shutdown` → `totalNanoAiu`, written only there, never to stdout) is read first and logged as `copilot.usage`.
+- An answer from a different model than the one requested fails the seat (no silent model swap).
+- Readiness is `copilot version` (no credits); a lost login fails the seat at call time.
 
 ## Gemini and Vertex AI billing
 

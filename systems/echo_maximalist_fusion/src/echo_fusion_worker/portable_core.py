@@ -271,7 +271,7 @@ class PortableCoreEngine:
                         os.environ.get("MAXIMALIST_MAX_OUTPUT_PER_CALL"), 1024, 4096
                     ),
                     max_output_tokens=self._positive_int(
-                        os.environ.get("MAXIMALIST_MAX_OUTPUT_TOKENS"), 100_000, 250_000
+                        os.environ.get("MAXIMALIST_MAX_OUTPUT_TOKENS"), 100_000, 500_000
                     ),
                 )
             # Roster Trinity judges answered by a subscription CLI need that CLI registered; refuse to start
@@ -402,7 +402,7 @@ class PortableCoreEngine:
                 os.environ.get("MAXIMALIST_MAX_INPUT_TOKENS"), 500_000, 1_000_000
             ),
             max_output_tokens=self._positive_int(
-                os.environ.get("MAXIMALIST_MAX_OUTPUT_TOKENS"), 100_000, 250_000
+                os.environ.get("MAXIMALIST_MAX_OUTPUT_TOKENS"), 100_000, 500_000
             ),
             max_estimated_cost_usd=min(
                 max(0.0, float(getattr(budget, "max_cost_usd", 5.0))), 5.0
