@@ -14,7 +14,9 @@ export const SESSION_SEAT_CLI = {
   gpt: "codex",
   grok: "grok",
   claude: "claude",
-  gemini: "gemini",
+  // Google retired the Gemini CLI's personal login on 2026-06-18 (UNSUPPORTED_CLIENT). Gemini 4 answers through the
+  // worker's locked-down GitHub Copilot CLI session instead (Commander 2026-12-05: Copilot CLI is back on).
+  gemini: "copilot",
 } as const satisfies Partial<Record<ModelId, string>>;
 
 type SessionSeatId = keyof typeof SESSION_SEAT_CLI;
