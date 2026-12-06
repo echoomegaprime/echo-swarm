@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -59,6 +60,11 @@ SESSION_CONCURRENCY_ENV = "MAXIMALIST_SESSION_CONCURRENCY"
 SESSION_MODELS_ENV = "MAXIMALIST_SESSION_MODELS"
 SESSION_TIMEOUT_ENV = "MAXIMALIST_SESSION_TIMEOUT_SECONDS"
 SESSION_OUTPUT_ENV = "MAXIMALIST_SESSION_OUTPUT_TOKENS"
+# Claude Code counts hidden thinking in usage.output_tokens (a 610-word reply measured 1572 on FORGE, 2026-12-05),
+# so the envelope needs headroom far above the visible answer. The answer itself stays at SESSION_ANSWER_WORDS.
+SESSION_OUTPUT_CEILING = 8192
+SESSION_ANSWER_WORDS = 512
+TRINITY_ANSWER_WORDS = 1024
 # Per CLI: MAXIMALIST_SESSION_<CLI>_BIN (absolute path of the executable) and MAXIMALIST_SESSION_<CLI>_HOME
 # (absolute path of that CLI's own login/config directory, passed to the child as CLI_HOME_VARIABLE[cli]).
 SESSION_BIN_ENV = "MAXIMALIST_SESSION_{cli}_BIN"
@@ -66,18 +72,33 @@ SESSION_HOME_ENV = "MAXIMALIST_SESSION_{cli}_HOME"
 
 SESSION_SUFFIX = "_session"
 LANE_REF_SEPARATOR = "::"  # <provider>::<model>, as fleet_lanes.LANE_SEPARATOR
-SESSION_CLIS = ("codex", "claude", "grok", "gemini")
+SESSION_CLIS = ("codex", "claude", "grok", "gemini", "copilot")
 # Gemini is never implied: the Gemini CLI on these hosts may be configured for Vertex AI, which bills
-# a cloud project. It is seated only when the operator names it.
+# a cloud project. Copilot is never implied either: its calls draw GitHub Copilot AI credits. Each is
+# seated only when the operator names it.
 DEFAULT_SESSION_CLIS = ("codex", "claude", "grok")
 SESSION_FAMILIES = {"codex": "openai", "claude": "anthropic", "grok": "xai", "gemini": "google"}
+# Copilot serves several labs' models, so its seats take the family of the model they run.
+COPILOT_MODEL_FAMILIES = (("gemini", "google"), ("mai-", "microsoft"), ("claude", "anthropic"),
+                          ("gpt", "openai"), ("grok", "xai"))
 DEFAULT_SESSION_MODELS: dict[str, tuple[str, ...]] = {
     "codex": ("session-default",),
     "claude": ("sonnet",),
     "grok": ("grok-4.7-build-fast", "grok-4.6"),  # Grok 1.0.96 on the worker host; chosen by measured latency
     "gemini": ("session-default",),
+    # Verified on FORGE 2026-12-05 (Copilot CLI 1.0.77, echoomegaprime login): both Gemini 4 and MAI Code 2 answer.
+    "copilot": ("gemini-4-neon", "gemini-4-carbon", "mai-code-2"),
 }
 SESSION_METERING = "host_subscription_zero_marginal_cost"
+COPILOT_METERING = "github_copilot_ai_credits"
+
+
+def session_family(cli: str, model: str) -> str:
+    """Provider family (and independence group) of a session seat."""
+    if cli == "copilot":
+        lowered = model.strip().lower()
+        return next((family for prefix, family in COPILOT_MODEL_FAMILIES if lowered.startswith(prefix)), "github")
+    return SESSION_FAMILIES[cli]
 # Appended to every Trinity call, gate lane or session CLI: the core drops a verdict that is not a JSON object.
 TRINITY_JSON_INSTRUCTION = ("\n\nReturn ONLY a JSON object with keys answer (string), confidence (0-1), "
                             "supported_claims, weak_claims, unresolved (arrays of strings).")
@@ -102,13 +123,16 @@ BASE_ENVIRONMENT = frozenset({
     "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
 })
 _BASE_PREFIXES = ("LC_",)
-CLI_HOME_VARIABLE = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "grok": "GROK_HOME"}
+CLI_HOME_VARIABLE = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "grok": "GROK_HOME",
+                     "copilot": "COPILOT_HOME"}
 CLI_ENVIRONMENT: dict[str, frozenset[str]] = {
     "codex": frozenset({"CODEX_HOME"}),
     # CLAUDE_CODE_OAUTH_TOKEN is Claude Code's subscription (setup-token) login, never an API key.
     "claude": frozenset({"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"}),
     "grok": frozenset({"GROK_HOME"}),
     "gemini": frozenset(),
+    # Copilot signs in with the stored GitHub login under HOME; GH_TOKEN/GITHUB_TOKEN never reach it.
+    "copilot": frozenset({"COPILOT_HOME"}),
 }
 _SCRUBBED_ENVIRONMENT = re.compile(
     r"(_API_KEY|_SECRET|_SECRET_KEY|_AUTH_TOKEN)$|SOVEREIGN|^ECHO_SDK_"
@@ -135,7 +159,7 @@ def session_output_floor(raw: str | None = None) -> int:
     fails alone if the reply still does not fit."""
     value = os.environ.get(SESSION_OUTPUT_ENV, "2048") if raw is None else raw
     try:
-        return min(max(int(value), 0), 4096)
+        return min(max(int(value), 0), SESSION_OUTPUT_CEILING)
     except ValueError:
         return 2048
 
@@ -402,6 +426,123 @@ class GrokSessionAdapter(HostSessionAdapter):
         return self._completion(text, {}, "estimated")
 
 
+# Copilot tools are an allowlist of one inert tool. Checked on Copilot CLI 1.0.77 on FORGE (2026-12-05) with a
+# secret-file canary: an EMPTY ``--available-tools=`` leaves every tool on (``view`` read ../secret.txt), while
+# ``--available-tools=report_intent`` exposes nothing that reads, writes, runs or fetches. The deny rules are a
+# second layer; deny always beats allow in Copilot's permission model.
+COPILOT_LOCKDOWN = (
+    "--available-tools=report_intent",
+    "--deny-tool=shell",
+    "--deny-tool=write",
+    "--deny-tool=url",
+    "--no-custom-instructions",
+    "--disable-builtin-mcps",
+    "--no-ask-user",
+    "--no-remote",
+    "--no-remote-export",
+    "--no-auto-update",
+)
+# The one tool the allowlist exposes; it only announces intent and touches nothing.
+COPILOT_INERT_TOOLS = frozenset({"report_intent"})
+_LOG = logging.getLogger(__name__)
+
+
+def _copilot_session_credits(events_file: Path) -> int | None:
+    """The call's GitHub Copilot AI credits in nano-AIU, or None.
+
+    Copilot CLI 1.0.77 writes the total only to the session's events.jsonl (the ``session.shutdown`` event's
+    ``totalNanoAiu``), never to stdout; measured on FORGE 2026-12-05 (MAI Code 2, one short prompt: 99,550,000)."""
+    try:
+        lines = events_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if '"session.shutdown"' not in line:
+            continue
+        try:
+            value = (json.loads(line).get("data") or {}).get("totalNanoAiu")
+        except (ValueError, AttributeError):
+            return None
+        return value if isinstance(value, int) and value >= 0 else None
+    return None
+
+
+@dataclass(slots=True)
+class CopilotSessionAdapter(HostSessionAdapter):
+    """GitHub Copilot CLI seat on the stored GitHub login. Calls draw Copilot AI credits.
+
+    The prompt goes through stdin (no ``-p``): seat prompts exceed Linux's 128 KiB single-argument limit, and
+    Copilot reads a non-interactive prompt from stdin. Output is JSONL; the answer is the last assistant message."""
+
+    command: str = "copilot"
+    # Copilot keeps every session (prompt included) under <COPILOT_HOME>/session-state/<id>; each call names its
+    # session id and removes that folder afterwards, so seat evidence does not pile up on the host disk.
+    state_home: Path | None = None
+
+    async def probe(self, model: str) -> bool:
+        # ``copilot version`` spends no credits; a prompt-based probe would bill every probe interval. A lost
+        # login or an unavailable model therefore fails the seat at call time, inside that seat.
+        try:
+            self._model_argument(model)
+            result = await asyncio.wait_for(
+                self.runner.run(self.command, ["version"], input_text="", working_directory=self.working_directory),
+                timeout=self.readiness_timeout_seconds,
+            )
+        except (OSError, ProviderError, TimeoutError, asyncio.TimeoutError):
+            return False
+        return result.return_code == 0 and "copilot cli" in result.stdout.lower()
+
+    async def complete(self, request: ProviderRequest) -> ProviderCompletion:
+        model = self._model_argument(request.model)
+        session_id = str(uuid.uuid4())
+        arguments = ["--output-format", "json", "--session-id", session_id, *COPILOT_LOCKDOWN]
+        if model is not None:
+            arguments.extend(("--model", model))
+        home = self.state_home if self.state_home is not None else Path.home() / ".copilot"
+        session_folder = Path(home) / "session-state" / session_id
+        try:
+            result = await self.runner.run(
+                self.command, arguments, input_text=request.prompt, working_directory=self.working_directory
+            )
+        finally:
+            nano_aiu = _copilot_session_credits(session_folder / "events.jsonl")
+            shutil.rmtree(session_folder, ignore_errors=True)
+        if result.return_code != 0:
+            raise self._failure(result)
+        text, answered_as, output_tokens, ran_tool = "", None, 0, False
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("type", ""))
+            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+            if kind == "tool.execution_start" and str(data.get("toolName", "")) not in COPILOT_INERT_TOOLS:
+                ran_tool = True
+            elif kind == "assistant.message":
+                text = str(data.get("content") or "")
+                answered_as = data.get("model") or answered_as
+                tokens = data.get("outputTokens")
+                if isinstance(tokens, int) and tokens >= 0:
+                    output_tokens += tokens
+        if ran_tool:
+            # Seat prompts carry retrieved evidence; an answer that used a tool is not used.
+            raise ProviderError("Copilot host session ran a tool despite the lockdown; the seat is refused")
+        text = text.strip()
+        if not text:
+            raise ProviderError("Copilot host session returned no result text")
+        if model is not None and answered_as and str(answered_as) != model:
+            raise ProviderError(f"Copilot host session answered as {answered_as}, not the requested {model}")
+        self.last_usage = {"output_tokens": output_tokens}
+        if nano_aiu is not None:
+            # GitHub Copilot AI credits (1 AIU = 1 credit = $0.01) bill outside the run's cost cap; log them.
+            self.last_usage["copilot_nano_aiu"] = nano_aiu
+            _LOG.info("copilot.usage model=%s ai_credits=%.4f", answered_as or model, nano_aiu / 1e9)
+        return self._completion(text, {"output_tokens": output_tokens}, "copilot_session")
+
+
 # Codex tools are switched off by config overrides, not ``--disable`` names: Codex 0.149.1 rejects a feature
 # name it does not know ("Unknown feature flag: sleep_tool") while both 0.149.1 and 0.173.0 accept these keys.
 # Checked on FORGE 2026-12-03 with a secret-file canary: 0.149.1 seats exposed ``web__run``; 0.173.0 (needed for
@@ -533,6 +674,7 @@ _ADAPTERS: dict[str, type[HostSessionAdapter]] = {
     "claude": ClaudeSessionAdapter,
     "grok": GrokSessionAdapter,
     "gemini": OAuthOnlyGeminiSessionAdapter,
+    "copilot": CopilotSessionAdapter,
 }
 
 
@@ -557,8 +699,13 @@ class SessionSeatAdapter:
             hint = request.context.get("length_hint_words") if isinstance(request.context, dict) else None
             prompt = request.prompt + (f"\n\nAim for under {int(hint)} words." if hint else "")
         else:
-            prompt = request.prompt + (TRINITY_JSON_INSTRUCTION if request.phase == "trinity" else "")
-            prompt = f"{prompt}\n\nKeep the entire response under {max(120, cap // 4)} words."
+            trinity = request.phase == "trinity"
+            prompt = request.prompt + (TRINITY_JSON_INSTRUCTION if trinity else "")
+            # A wider envelope buys thinking headroom, not a longer answer: run seats stay at 512 words.
+            # A session judge reserves max(session floor, Trinity reserve), so its cap can be 6144; its verdict
+            # stays at the 1024 words it was asked for at the 4096 Trinity reserve.
+            words = max(120, min(cap // 4, TRINITY_ANSWER_WORDS if trinity else SESSION_ANSWER_WORDS))
+            prompt = f"{prompt}\n\nKeep the entire response under {words} words."
         try:
             completion = await self.inner.complete(replace(request, prompt=prompt))
         except ProviderError:
@@ -826,8 +973,8 @@ class SessionSeatPlan:
                     provider=session_provider_name(cli),
                     model=model,
                     # The model family, not the CLI: a Codex seat is not independent of a gate GPT lane.
-                    provider_family=SESSION_FAMILIES[cli],
-                    independence_group=SESSION_FAMILIES[cli],
+                    provider_family=session_family(cli, model),
+                    independence_group=session_family(cli, model),
                     cost_class="free",
                     latency_class="slow",
                     privacy_class="external",
@@ -944,6 +1091,8 @@ class SessionSeatPlan:
             "timeout_seconds": self.timeout_seconds,
             "reserved_output_tokens": self.output_tokens,
             "metering": SESSION_METERING,
+            "metering_by_cli": {cli: COPILOT_METERING if cli == "copilot" else SESSION_METERING
+                                for cli in self.clis},
             "trinity": list(self.judges),
             "planner": "fleet_gate",
             "commands": {cli: self.commands.get(cli, _default_command(cli)) for cli in self.clis},

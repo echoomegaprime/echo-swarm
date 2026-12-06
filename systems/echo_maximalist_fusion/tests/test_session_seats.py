@@ -558,7 +558,8 @@ def test_gemini_is_seated_only_when_named_and_settings_are_validated(tmp_path: P
     assert session_seats.requested_session_clis("default") == ("codex", "claude", "grok")
     assert session_seats.requested_session_clis("grok, codex,grok") == ("grok", "codex")
     with pytest.raises(ValueError, match="unsupported CLIs"):
-        session_seats.requested_session_clis("codex,copilot")
+        session_seats.requested_session_clis("codex,cursor")
+    assert session_seats.requested_session_clis("codex,copilot") == ("codex", "copilot")
     runtime = _runtime(tmp_path, monkeypatch, MAXIMALIST_SESSION_SEATS="gemini,grok",
                        MAXIMALIST_SESSION_SEATS_PER_CLI="2", MAXIMALIST_SESSION_CONCURRENCY="9",
                        MAXIMALIST_SESSION_MODELS="grok=grok-4.5;codex=ignored-when-not-seated",
@@ -611,7 +612,7 @@ def test_session_seats_reserve_the_session_envelope_and_never_fall_back(tmp_path
     monkeypatch.setenv(session_seats.SESSION_OUTPUT_ENV, "0")
     assert providers.prepare(session_request)[1].max_output_tokens == 1024
     monkeypatch.setenv(session_seats.SESSION_OUTPUT_ENV, "999999")
-    assert providers.prepare(session_request)[1].max_output_tokens == 4096
+    assert providers.prepare(session_request)[1].max_output_tokens == session_seats.SESSION_OUTPUT_CEILING == 8192
 
 
 # ------------------------------------------------------------------ the core's real run controller
@@ -988,3 +989,215 @@ def test_session_judge_canary_runs_the_cli_the_worker_uses_and_reports_failures(
     with pytest.raises(ValueError, match="not a subscription-CLI"):
         asyncio.run(session_seats.session_judge_canary("openai", "gpt-6-astra", "p", 4096,
                                                        working_directory=tmp_path / "canary"))
+
+
+# ------------------------------------------------------------------ budgets (Commander 2026-12-05: increase them)
+def test_session_envelope_reaches_6144_so_claude_thinking_tokens_fit() -> None:
+    # Claude Code counts hidden thinking in usage.output_tokens: a 610-word reply measured 1572 tokens on FORGE,
+    # and recert run_2e9ae46f lost a Sonnet seat at 2535 > 2048. The envelope may now go to 8192.
+    assert session_seats.session_output_floor("6144") == 6144
+    assert session_seats.session_output_floor("9000") == 8192
+
+
+def test_a_wider_envelope_keeps_the_answer_length_hint_at_512_words() -> None:
+    # The reservation grows for thinking headroom; the visible answer the seat is asked for does not.
+    inner = _Inner()
+    asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "sonnet", cap=6144)))
+    assert inner.requests[0].prompt == "question\n\nKeep the entire response under 512 words."
+    inner = _Inner()
+    asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "sonnet", cap=1000)))
+    assert inner.requests[0].prompt == "question\n\nKeep the entire response under 250 words."
+
+
+def test_a_claude_reply_with_thinking_inside_the_wider_envelope_passes() -> None:
+    inner = _Inner(completion=ProviderCompletion(text="critique", output_tokens=2535, usage_source="claude_session"))
+    completion = asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "sonnet",
+                                                                                     cap=6144)))
+    assert completion.output_tokens == 2535
+
+
+def test_run_output_cap_may_rise_past_250k(tmp_path: Path, monkeypatch) -> None:
+    engine = _runtime(tmp_path, monkeypatch, MAXIMALIST_SESSION_SEATS="1", MAXIMALIST_MAX_OUTPUT_TOKENS="320000",
+                      MAXIMALIST_SESSION_OUTPUT_TOKENS="6144")
+    assert engine._policy(object()).max_output_tokens == 320_000
+    assert engine.session_seats.output_tokens == 6144
+
+
+# ------------------------------------------------------------------ Copilot CLI adapter (Commander 2026-12-05)
+def _copilot_jsonl(*events: dict) -> str:
+    return "\n".join(json.dumps(event) for event in events) + "\n"
+
+
+def _copilot_message(content: str, model: str, output_tokens: int, tool_requests=()) -> dict:
+    return {"type": "assistant.message", "data": {"content": content, "model": model,
+                                                  "outputTokens": output_tokens, "toolRequests": list(tool_requests)}}
+
+
+COPILOT_OK = _copilot_jsonl(
+    {"type": "session.tools_updated", "data": {"model": "gemini-4-neon"}},
+    {"type": "assistant.message_delta", "data": {"deltaContent": "partial"}},
+    _copilot_message("final answer", "gemini-4-neon", 37),
+    {"type": "result", "data": {}},
+)
+
+
+def test_copilot_command_is_locked_down_and_the_prompt_travels_by_stdin(tmp_path: Path) -> None:
+    from echo_fusion_worker.session_seats import CopilotSessionAdapter
+
+    runner = FakeRunner(SessionCommandResult(0, COPILOT_OK, ""))
+    adapter = CopilotSessionAdapter(working_directory=tmp_path / "copilot", runner=runner)
+    completion = asyncio.run(adapter.complete(_request("copilot_session", "gemini-4-neon", prompt="seat prompt é")))
+    call = runner.calls[0]
+    arguments = call["arguments"]
+    # stdin, not -p: seat prompts exceed Linux's 128 KiB single-argument limit
+    assert call["executable"] == "copilot" and call["input_text"] == "seat prompt é"
+    assert "-p" not in arguments and "--prompt" not in arguments
+    assert arguments[arguments.index("--output-format") + 1] == "json"
+    assert arguments[arguments.index("--model") + 1] == "gemini-4-neon"
+    # An empty --available-tools leaves every tool on (FORGE canary 2026-12-05 read ../secret.txt); one inert tool.
+    assert "--available-tools=report_intent" in arguments
+    assert {"--deny-tool=shell", "--deny-tool=write", "--deny-tool=url"} <= set(arguments)
+    assert {"--no-custom-instructions", "--disable-builtin-mcps", "--no-ask-user", "--no-remote",
+            "--no-auto-update"} <= set(arguments)
+    assert not any(a.startswith(("--allow-all", "--yolo", "--allow-tool", "--allow-url", "--add-dir"))
+                   for a in arguments)
+    assert completion.text == "final answer" and completion.output_tokens == 37
+    assert completion.usage_source == "copilot_session"
+
+
+def test_copilot_default_model_omits_the_model_flag(tmp_path: Path) -> None:
+    from echo_fusion_worker.session_seats import CopilotSessionAdapter
+
+    runner = FakeRunner(SessionCommandResult(0, COPILOT_OK, ""))
+    asyncio.run(CopilotSessionAdapter(working_directory=tmp_path, runner=runner).complete(
+        _request("copilot_session", "session-default")))
+    assert "--model" not in runner.calls[0]["arguments"]
+
+
+@pytest.mark.parametrize(("stdout", "match"), [
+    (_copilot_jsonl({"type": "tool.execution_start", "data": {"toolName": "view"}},
+                    _copilot_message("secret", "gemini-4-neon", 5)), "ran a tool"),
+    (_copilot_jsonl(_copilot_message("", "gemini-4-neon", 0)), "no result text"),
+    (_copilot_jsonl(_copilot_message("an answer", "claude-sonnet-5", 9)), "answered as claude-sonnet-5"),
+    ("not json at all\n", "no result text"),
+])
+def test_copilot_tool_use_empty_reply_and_model_swap_fail_the_seat(tmp_path: Path, stdout: str, match: str) -> None:
+    from echo_fusion_worker.session_seats import CopilotSessionAdapter
+
+    with pytest.raises(ProviderError, match=match):
+        asyncio.run(CopilotSessionAdapter(working_directory=tmp_path, runner=FakeRunner(
+            SessionCommandResult(0, stdout, ""))).complete(_request("copilot_session", "gemini-4-neon")))
+
+
+def test_copilot_failures_and_probe(tmp_path: Path) -> None:
+    from echo_fusion_worker.session_seats import CopilotSessionAdapter
+
+    with pytest.raises(ProviderError, match="exit code 1") as raised:
+        asyncio.run(CopilotSessionAdapter(working_directory=tmp_path, runner=FakeRunner(
+            SessionCommandResult(1, "", "HTTP 429 rate limited"))).complete(_request("copilot_session", "mai-code-2")))
+    assert raised.value.retryable is True
+
+    def probe(result) -> bool:
+        return asyncio.run(CopilotSessionAdapter(working_directory=tmp_path, runner=FakeRunner(result)).probe(
+            "gemini-4-neon"))
+
+    # ``copilot version`` spends no AI credits; a prompt-based probe would bill every five minutes.
+    ok = FakeRunner(SessionCommandResult(0, "GitHub Copilot CLI 1.0.77.\n", ""))
+    assert asyncio.run(CopilotSessionAdapter(working_directory=tmp_path, runner=ok).probe("gemini-4-neon")) is True
+    assert ok.calls[0]["arguments"] == ["version"]
+    assert probe(SessionCommandResult(1, "", "boom")) is False
+    assert probe(SessionCommandResult(0, "something else", "")) is False
+    assert probe(ProviderError("host session command is unavailable: copilot")) is False
+
+
+def test_copilot_seats_take_the_family_of_their_model_and_no_github_token(tmp_path: Path, monkeypatch) -> None:
+    assert session_seats.session_family("copilot", "gemini-4-neon") == "google"
+    assert session_seats.session_family("copilot", "mai-code-2") == "microsoft"
+    assert session_seats.session_family("copilot", "claude-opus-5-5") == "anthropic"
+    assert session_seats.session_family("copilot", "gpt-6.2-sol") == "openai"
+    assert session_seats.session_family("copilot", "grok-4.7") == "xai"
+    assert session_seats.session_family("claude", "anything") == "anthropic"
+    assert "copilot" in session_seats.SESSION_CLIS and "copilot" not in session_seats.DEFAULT_SESSION_CLIS
+    environment = session_seats.scrubbed_environment(
+        {"HOME": "/home/forge", "GH_TOKEN": "x", "GITHUB_TOKEN": "y", "COPILOT_GITHUB_TOKEN": "z",
+         "COPILOT_HOME": "/home/forge/.copilot"},
+        allowed=session_seats.CLI_ENVIRONMENT["copilot"])
+    assert environment == {"HOME": "/home/forge", "COPILOT_HOME": "/home/forge/.copilot"}
+    registry = _runtime(tmp_path, monkeypatch, MAXIMALIST_SESSION_SEATS="copilot",
+                        MAXIMALIST_SESSION_MODELS="copilot=gemini-4-neon,mai-code-2").registry
+    families = {(seat.model, seat.provider_family) for seat in registry.seats if seat.provider == "copilot_session"}
+    assert families == {("gemini-4-neon", "google"), ("mai-code-2", "microsoft")}
+
+
+# ------------------------------------------------------------------ review fixes (2026-12-05)
+def test_trinity_hint_stays_1024_words_when_the_session_envelope_is_6144() -> None:
+    # prepare() gives a session judge max(session floor, Trinity reserve) = 6144 in production.
+    inner = _Inner()
+    asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "opus", cap=6144,
+                                                                        phase="trinity")))
+    assert inner.requests[0].prompt.endswith("Keep the entire response under 1024 words.")
+
+
+class _SessionDirRunner(FakeRunner):
+    """Creates the session folder Copilot would write for --session-id, then answers."""
+
+    def __init__(self, result, state_home: Path) -> None:
+        super().__init__(result)
+        self.state_home = state_home
+
+    async def run(self, executable, arguments, *, input_text, working_directory):
+        session = arguments[arguments.index("--session-id") + 1]
+        folder = self.state_home / "session-state" / session
+        folder.mkdir(parents=True)
+        # Copilot writes its credit total only here (session.shutdown), never to stdout (FORGE 2026-12-05).
+        events = [{"type": "user.message", "data": {"content": input_text}},
+                  {"type": "session.shutdown", "data": {"totalPremiumRequests": 1, "totalNanoAiu": 99550000}}]
+        (folder / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        return await super().run(executable, arguments, input_text=input_text, working_directory=working_directory)
+
+
+def test_copilot_removes_its_session_folder_and_records_ai_credits(tmp_path: Path) -> None:
+    from echo_fusion_worker.session_seats import CopilotSessionAdapter
+
+    home = tmp_path / "copilot-home"
+    (home / "session-state" / "someone-else").mkdir(parents=True)
+    runner = _SessionDirRunner(SessionCommandResult(0, COPILOT_OK, ""), home)
+    adapter = CopilotSessionAdapter(working_directory=tmp_path / "w", runner=runner, state_home=home)
+    asyncio.run(adapter.complete(_request("copilot_session", "gemini-4-neon", prompt="evidence")))
+    arguments = runner.calls[0]["arguments"]
+    assert "--no-remote-export" in arguments
+    assert [p.name for p in (home / "session-state").iterdir()] == ["someone-else"]  # only its own folder goes
+    assert adapter.last_usage["copilot_nano_aiu"] == 99550000
+    failing = _SessionDirRunner(SessionCommandResult(1, "", "boom"), home)
+    with pytest.raises(ProviderError):
+        asyncio.run(CopilotSessionAdapter(working_directory=tmp_path / "w", runner=failing, state_home=home).complete(
+            _request("copilot_session", "gemini-4-neon")))
+    assert [p.name for p in (home / "session-state").iterdir()] == ["someone-else"]
+
+
+def test_copilot_inert_report_intent_tool_does_not_fail_the_seat(tmp_path: Path) -> None:
+    from echo_fusion_worker.session_seats import CopilotSessionAdapter
+
+    stdout = _copilot_jsonl({"type": "tool.execution_start", "data": {"toolName": "report_intent"}},
+                            {"type": "tool.execution_complete", "data": {"success": True}},
+                            _copilot_message("answer", "mai-code-2", 12))
+    completion = asyncio.run(CopilotSessionAdapter(working_directory=tmp_path, runner=FakeRunner(
+        SessionCommandResult(0, stdout, ""))).complete(_request("copilot_session", "mai-code-2")))
+    assert completion.text == "answer"
+
+
+def test_production_drop_in_fits_its_own_run_output_cap(tmp_path: Path, monkeypatch) -> None:
+    # The deployed drop-in (four CLIs, 16 session seats at 6144) must pass the start-up budget check, with the
+    # first pass taking at most half the run cap (the rest is retask/critique/verify plus Trinity).
+    conf = (Path(__file__).resolve().parents[1] / "deploy" / "session-seats.conf").read_text(encoding="utf-8")
+    environment = dict(line.removeprefix("Environment=").split("=", 1)
+                       for line in conf.splitlines() if line.startswith("Environment="))
+    keep = ("MAXIMALIST_SESSION_SEATS", "MAXIMALIST_SESSION_MODELS", "MAXIMALIST_SESSION_OUTPUT_TOKENS",
+            "MAXIMALIST_MAX_OUTPUT_TOKENS")
+    engine = _runtime(tmp_path, monkeypatch, **{name: environment[name] for name in keep})
+    plan = engine.session_seats
+    assert plan.clis == ("codex", "grok", "claude", "copilot") and plan.seat_count == 16
+    cap = engine._policy(object()).max_output_tokens
+    first_pass = sum(max(plan.output_tokens, 1024) if seat.provider.endswith("_session") else 1024
+                     for seat in engine.registry.seats)
+    assert first_pass <= cap // 2, (first_pass, cap)
