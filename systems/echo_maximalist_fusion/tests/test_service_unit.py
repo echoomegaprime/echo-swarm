@@ -102,7 +102,9 @@ def test_session_seats_drop_in_sizes_memory_and_keeps_the_worker_alive_on_cli_oo
         line.removeprefix("Environment=").split("=", 1)
         for line in text.splitlines() if line.startswith("Environment=")
     )
-    assert environment["MAXIMALIST_SESSION_SEATS"] == "codex,grok,claude"
+    assert environment["MAXIMALIST_SESSION_SEATS"] == "codex,grok,claude,copilot"
+    assert environment["MAXIMALIST_SESSION_COPILOT_BIN"].startswith("/")
+    assert "copilot=gemini-4-neon," in environment["MAXIMALIST_SESSION_MODELS"]
     assert environment["MAXIMALIST_SESSION_GROK_BIN"].startswith("/")
     assert environment["MAXIMALIST_SESSION_GROK_HOME"].startswith("/")
     # Claude seats run a pinned Claude Code (Fable 5.2 needs 2.1.290+); its login reaches the child through HOME.
