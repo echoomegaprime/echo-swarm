@@ -611,7 +611,7 @@ def test_session_seats_reserve_the_session_envelope_and_never_fall_back(tmp_path
     monkeypatch.setenv(session_seats.SESSION_OUTPUT_ENV, "0")
     assert providers.prepare(session_request)[1].max_output_tokens == 1024
     monkeypatch.setenv(session_seats.SESSION_OUTPUT_ENV, "999999")
-    assert providers.prepare(session_request)[1].max_output_tokens == 4096
+    assert providers.prepare(session_request)[1].max_output_tokens == session_seats.SESSION_OUTPUT_CEILING == 8192
 
 
 # ------------------------------------------------------------------ the core's real run controller
@@ -988,3 +988,35 @@ def test_session_judge_canary_runs_the_cli_the_worker_uses_and_reports_failures(
     with pytest.raises(ValueError, match="not a subscription-CLI"):
         asyncio.run(session_seats.session_judge_canary("openai", "gpt-6-astra", "p", 4096,
                                                        working_directory=tmp_path / "canary"))
+
+
+# ------------------------------------------------------------------ budgets (Commander 2026-12-05: increase them)
+def test_session_envelope_reaches_6144_so_claude_thinking_tokens_fit() -> None:
+    # Claude Code counts hidden thinking in usage.output_tokens: a 610-word reply measured 1572 tokens on FORGE,
+    # and recert run_2e9ae46f lost a Sonnet seat at 2535 > 2048. The envelope may now go to 8192.
+    assert session_seats.session_output_floor("6144") == 6144
+    assert session_seats.session_output_floor("9000") == 8192
+
+
+def test_a_wider_envelope_keeps_the_answer_length_hint_at_512_words() -> None:
+    # The reservation grows for thinking headroom; the visible answer the seat is asked for does not.
+    inner = _Inner()
+    asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "sonnet", cap=6144)))
+    assert inner.requests[0].prompt == "question\n\nKeep the entire response under 512 words."
+    inner = _Inner()
+    asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "sonnet", cap=1000)))
+    assert inner.requests[0].prompt == "question\n\nKeep the entire response under 250 words."
+
+
+def test_a_claude_reply_with_thinking_inside_the_wider_envelope_passes() -> None:
+    inner = _Inner(completion=ProviderCompletion(text="critique", output_tokens=2535, usage_source="claude_session"))
+    completion = asyncio.run(SessionSeatAdapter("claude", inner).complete(_request("claude_session", "sonnet",
+                                                                                     cap=6144)))
+    assert completion.output_tokens == 2535
+
+
+def test_run_output_cap_may_rise_past_250k(tmp_path: Path, monkeypatch) -> None:
+    engine = _runtime(tmp_path, monkeypatch, MAXIMALIST_SESSION_SEATS="1", MAXIMALIST_MAX_OUTPUT_TOKENS="320000",
+                      MAXIMALIST_SESSION_OUTPUT_TOKENS="6144")
+    assert engine._policy(object()).max_output_tokens == 320_000
+    assert engine.session_seats.output_tokens == 6144

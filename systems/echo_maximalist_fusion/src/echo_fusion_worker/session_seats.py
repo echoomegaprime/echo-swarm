@@ -59,6 +59,10 @@ SESSION_CONCURRENCY_ENV = "MAXIMALIST_SESSION_CONCURRENCY"
 SESSION_MODELS_ENV = "MAXIMALIST_SESSION_MODELS"
 SESSION_TIMEOUT_ENV = "MAXIMALIST_SESSION_TIMEOUT_SECONDS"
 SESSION_OUTPUT_ENV = "MAXIMALIST_SESSION_OUTPUT_TOKENS"
+# Claude Code counts hidden thinking in usage.output_tokens (a 610-word reply measured 1572 on FORGE, 2026-12-05),
+# so the envelope needs headroom far above the visible answer. The answer itself stays at SESSION_ANSWER_WORDS.
+SESSION_OUTPUT_CEILING = 8192
+SESSION_ANSWER_WORDS = 512
 # Per CLI: MAXIMALIST_SESSION_<CLI>_BIN (absolute path of the executable) and MAXIMALIST_SESSION_<CLI>_HOME
 # (absolute path of that CLI's own login/config directory, passed to the child as CLI_HOME_VARIABLE[cli]).
 SESSION_BIN_ENV = "MAXIMALIST_SESSION_{cli}_BIN"
@@ -135,7 +139,7 @@ def session_output_floor(raw: str | None = None) -> int:
     fails alone if the reply still does not fit."""
     value = os.environ.get(SESSION_OUTPUT_ENV, "2048") if raw is None else raw
     try:
-        return min(max(int(value), 0), 4096)
+        return min(max(int(value), 0), SESSION_OUTPUT_CEILING)
     except ValueError:
         return 2048
 
@@ -557,8 +561,11 @@ class SessionSeatAdapter:
             hint = request.context.get("length_hint_words") if isinstance(request.context, dict) else None
             prompt = request.prompt + (f"\n\nAim for under {int(hint)} words." if hint else "")
         else:
-            prompt = request.prompt + (TRINITY_JSON_INSTRUCTION if request.phase == "trinity" else "")
-            prompt = f"{prompt}\n\nKeep the entire response under {max(120, cap // 4)} words."
+            trinity = request.phase == "trinity"
+            prompt = request.prompt + (TRINITY_JSON_INSTRUCTION if trinity else "")
+            # A wider envelope buys thinking headroom, not a longer answer: run seats stay at 512 words.
+            words = max(120, cap // 4) if trinity else max(120, min(cap // 4, SESSION_ANSWER_WORDS))
+            prompt = f"{prompt}\n\nKeep the entire response under {words} words."
         try:
             completion = await self.inner.complete(replace(request, prompt=prompt))
         except ProviderError:

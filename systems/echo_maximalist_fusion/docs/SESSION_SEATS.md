@@ -22,7 +22,7 @@ Swarm-side health validation, which has not been tested against the new block.
 | `MAXIMALIST_SESSION_CONCURRENCY` | 2 (1-4) | Calls in flight per CLI. |
 | `MAXIMALIST_SESSION_MODELS` | `codex=session-default;claude=sonnet;grok=grok-4.7-build-fast,grok-4.6;gemini=session-default` | Models per CLI; a CLI's seats cycle through its list. `session-default` passes no model flag. |
 | `MAXIMALIST_SESSION_TIMEOUT_SECONDS` | 420 | Per-call deadline; always kept 5 s inside `MAXIMALIST_REQUEST_TIMEOUT_SECONDS`. |
-| `MAXIMALIST_SESSION_OUTPUT_TOKENS` | 2048 (0-4096) | Output envelope reserved per session call. `0` keeps the run's per-call cap. |
+| `MAXIMALIST_SESSION_OUTPUT_TOKENS` | 2048 (0-8192) | Output envelope reserved per session call. `0` keeps the run's per-call cap. Claude Code counts hidden thinking here, so production reserves 6144; run seats are still asked for at most 512 words. |
 | `MAXIMALIST_SESSION_<CLI>_BIN` | the CLI name on `PATH` | Absolute path of that CLI's executable, e.g. `MAXIMALIST_SESSION_GROK_BIN`. |
 | `MAXIMALIST_SESSION_<CLI>_HOME` | unset | Absolute path of that CLI's own login directory, passed to it as `CODEX_HOME`, `CLAUDE_CONFIG_DIR` or `GROK_HOME`. |
 
