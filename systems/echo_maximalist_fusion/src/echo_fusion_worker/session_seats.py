@@ -447,6 +447,26 @@ COPILOT_INERT_TOOLS = frozenset({"report_intent"})
 _LOG = logging.getLogger(__name__)
 
 
+def _copilot_session_credits(events_file: Path) -> int | None:
+    """The call's GitHub Copilot AI credits in nano-AIU, or None.
+
+    Copilot CLI 1.0.77 writes the total only to the session's events.jsonl (the ``session.shutdown`` event's
+    ``totalNanoAiu``), never to stdout; measured on FORGE 2026-12-05 (MAI Code 2, one short prompt: 99,550,000)."""
+    try:
+        lines = events_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if '"session.shutdown"' not in line:
+            continue
+        try:
+            value = (json.loads(line).get("data") or {}).get("totalNanoAiu")
+        except (ValueError, AttributeError):
+            return None
+        return value if isinstance(value, int) and value >= 0 else None
+    return None
+
+
 @dataclass(slots=True)
 class CopilotSessionAdapter(HostSessionAdapter):
     """GitHub Copilot CLI seat on the stored GitHub login. Calls draw Copilot AI credits.
@@ -478,16 +498,18 @@ class CopilotSessionAdapter(HostSessionAdapter):
         arguments = ["--output-format", "json", "--session-id", session_id, *COPILOT_LOCKDOWN]
         if model is not None:
             arguments.extend(("--model", model))
+        home = self.state_home if self.state_home is not None else Path.home() / ".copilot"
+        session_folder = Path(home) / "session-state" / session_id
         try:
             result = await self.runner.run(
                 self.command, arguments, input_text=request.prompt, working_directory=self.working_directory
             )
         finally:
-            home = self.state_home if self.state_home is not None else Path.home() / ".copilot"
-            shutil.rmtree(Path(home) / "session-state" / session_id, ignore_errors=True)
+            nano_aiu = _copilot_session_credits(session_folder / "events.jsonl")
+            shutil.rmtree(session_folder, ignore_errors=True)
         if result.return_code != 0:
             raise self._failure(result)
-        text, answered_as, output_tokens, ran_tool, nano_aiu = "", None, 0, False, None
+        text, answered_as, output_tokens, ran_tool = "", None, 0, False
         for line in result.stdout.splitlines():
             try:
                 event = json.loads(line)
@@ -499,8 +521,6 @@ class CopilotSessionAdapter(HostSessionAdapter):
             data = event.get("data") if isinstance(event.get("data"), dict) else {}
             if kind == "tool.execution_start" and str(data.get("toolName", "")) not in COPILOT_INERT_TOOLS:
                 ran_tool = True
-            elif kind == "session.usage_checkpoint" and isinstance(data.get("totalNanoAiu"), int):
-                nano_aiu = data["totalNanoAiu"]
             elif kind == "assistant.message":
                 text = str(data.get("content") or "")
                 answered_as = data.get("model") or answered_as

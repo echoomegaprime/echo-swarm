@@ -56,11 +56,12 @@ draw on the same Max pool as the `anthropic` Trinity lanes.
 
 ## Copilot CLI seats (AI credits)
 
-`copilot` seats run GitHub Copilot CLI on the host's stored GitHub login (`COPILOT_HOME` is the only extra variable; `GH_TOKEN`, `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN` never reach the child). Unlike the other CLIs, each call draws GitHub Copilot AI credits ($0.01 each); a small prompt measured about 6 credits on 2026-12-05, mostly the CLI's own harness. GitHub bills these; the run's $5 cap does not see them.
+`copilot` seats run GitHub Copilot CLI on the host's stored GitHub login (`COPILOT_HOME` is the only extra variable; `GH_TOKEN`, `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN` never reach the child). Unlike the other CLIs, each call draws GitHub Copilot AI credits ($0.01 each); measured on 2026-12-05: about 0.1 credit for a short MAI Code 2 prompt, and up to about 6 credits for an earlier small probe. GitHub bills these; the run's $5 cap does not see them.
 
 - Seats take the family of their model: `gemini-*` google, `mai-*` microsoft, `claude*` anthropic, `gpt*` openai, `grok*` xai.
 - The prompt goes on stdin (no `-p`): seat prompts exceed Linux's 128 KiB single-argument limit.
-- Lockdown: `--available-tools=report_intent` plus `--deny-tool=shell|write|url`, no custom instructions, no built-in MCP servers, no remote, no auto-update. An empty `--available-tools=` leaves every tool on: the FORGE canary read `../secret.txt` with it. Any `tool.execution` event fails the seat.
+- Lockdown: `--available-tools=report_intent` plus `--deny-tool=shell|write|url`, no custom instructions, no built-in MCP servers, no remote, no auto-update. An empty `--available-tools=` leaves every tool on: the FORGE canary read `../secret.txt` with it. A `tool.execution_start` for any tool other than the inert `report_intent` fails the seat.
+- Each call names its `--session-id` and deletes that folder under `<COPILOT_HOME>/session-state/` afterwards (success or failure); the call's credit total (`session.shutdown` → `totalNanoAiu`, written only there, never to stdout) is read first and logged as `copilot.usage`.
 - An answer from a different model than the one requested fails the seat (no silent model swap).
 - Readiness is `copilot version` (no credits); a lost login fails the seat at call time.
 

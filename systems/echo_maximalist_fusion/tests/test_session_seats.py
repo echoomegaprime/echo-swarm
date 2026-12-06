@@ -1149,7 +1149,10 @@ class _SessionDirRunner(FakeRunner):
         session = arguments[arguments.index("--session-id") + 1]
         folder = self.state_home / "session-state" / session
         folder.mkdir(parents=True)
-        (folder / "events.jsonl").write_text(input_text, encoding="utf-8")
+        # Copilot writes its credit total only here (session.shutdown), never to stdout (FORGE 2026-12-05).
+        events = [{"type": "user.message", "data": {"content": input_text}},
+                  {"type": "session.shutdown", "data": {"totalPremiumRequests": 1, "totalNanoAiu": 99550000}}]
+        (folder / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
         return await super().run(executable, arguments, input_text=input_text, working_directory=working_directory)
 
 
@@ -1158,14 +1161,13 @@ def test_copilot_removes_its_session_folder_and_records_ai_credits(tmp_path: Pat
 
     home = tmp_path / "copilot-home"
     (home / "session-state" / "someone-else").mkdir(parents=True)
-    stdout = COPILOT_OK + _copilot_jsonl({"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 5726400000}})
-    runner = _SessionDirRunner(SessionCommandResult(0, stdout, ""), home)
+    runner = _SessionDirRunner(SessionCommandResult(0, COPILOT_OK, ""), home)
     adapter = CopilotSessionAdapter(working_directory=tmp_path / "w", runner=runner, state_home=home)
     asyncio.run(adapter.complete(_request("copilot_session", "gemini-4-neon", prompt="evidence")))
     arguments = runner.calls[0]["arguments"]
     assert "--no-remote-export" in arguments
     assert [p.name for p in (home / "session-state").iterdir()] == ["someone-else"]  # only its own folder goes
-    assert adapter.last_usage["copilot_nano_aiu"] == 5726400000
+    assert adapter.last_usage["copilot_nano_aiu"] == 99550000
     failing = _SessionDirRunner(SessionCommandResult(1, "", "boom"), home)
     with pytest.raises(ProviderError):
         asyncio.run(CopilotSessionAdapter(working_directory=tmp_path / "w", runner=failing, state_home=home).complete(
@@ -1182,3 +1184,20 @@ def test_copilot_inert_report_intent_tool_does_not_fail_the_seat(tmp_path: Path)
     completion = asyncio.run(CopilotSessionAdapter(working_directory=tmp_path, runner=FakeRunner(
         SessionCommandResult(0, stdout, ""))).complete(_request("copilot_session", "mai-code-2")))
     assert completion.text == "answer"
+
+
+def test_production_drop_in_fits_its_own_run_output_cap(tmp_path: Path, monkeypatch) -> None:
+    # The deployed drop-in (four CLIs, 16 session seats at 6144) must pass the start-up budget check, with the
+    # first pass taking at most half the run cap (the rest is retask/critique/verify plus Trinity).
+    conf = (Path(__file__).resolve().parents[1] / "deploy" / "session-seats.conf").read_text(encoding="utf-8")
+    environment = dict(line.removeprefix("Environment=").split("=", 1)
+                       for line in conf.splitlines() if line.startswith("Environment="))
+    keep = ("MAXIMALIST_SESSION_SEATS", "MAXIMALIST_SESSION_MODELS", "MAXIMALIST_SESSION_OUTPUT_TOKENS",
+            "MAXIMALIST_MAX_OUTPUT_TOKENS")
+    engine = _runtime(tmp_path, monkeypatch, **{name: environment[name] for name in keep})
+    plan = engine.session_seats
+    assert plan.clis == ("codex", "grok", "claude", "copilot") and plan.seat_count == 16
+    cap = engine._policy(object()).max_output_tokens
+    first_pass = sum(max(plan.output_tokens, 1024) if seat.provider.endswith("_session") else 1024
+                     for seat in engine.registry.seats)
+    assert first_pass <= cap // 2, (first_pass, cap)
