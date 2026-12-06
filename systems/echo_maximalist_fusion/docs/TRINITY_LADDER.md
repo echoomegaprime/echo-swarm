@@ -17,7 +17,7 @@ quality:
 | Pin | Why it missed | Fix |
 |---|---|---|
 | `xai::grok-4.6` | It explained the pump without writing the READY line the seat canary checks for. It judges well at Trinity size. | Pins now take a judge canary (below). |
-| `anthropic::claude-opus-5-5` | The FORGE Claude CLI pool fails with an OAuth org block (403). | Pin `anthropic-api::claude-opus-5-5`. The gate now drops `temperature` for it through `limits_json.omit_params` (build-tracker PR #76). |
+| `anthropic::claude-opus-5-5` | The FORGE Claude CLI pool fails with an OAuth org block (403). Root cause (2026-12-05): a dead `CLAUDE_CODE_OAUTH_TOKEN` in forge's `~/.claude/settings.json` `env` block overrode every login; it now holds a fresh setup-token. | `claude_session::claude-opus-5-5` is pinned first (Claude Code CLI login, Commander's rule: all labs on CLI OAuth). `anthropic-api::claude-opus-5-5` stays as the fallback; the gate drops `temperature` for it through `limits_json.omit_params` (build-tracker PR #76). |
 | `openai::gpt-6-astra` | Its catalog `auth_ref` `gate:openai::OPENAI_API_KEY` never resolved (401). After the fix: no API credits (429). | The Commander's rule: GPT runs on the Codex CLI's ChatGPT login, not metered API credits. The pin is now `codex_session::gpt-6-astra` (see Subscription-CLI judges). |
 
 ## Judge canary
