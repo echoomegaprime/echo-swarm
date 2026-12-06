@@ -648,8 +648,9 @@ COUNCIL_MAX_OUTPUT_TOKENS = 8192
 # A council caller names a length (64-8192 tokens); the CLI gets it as a word hint, and the seat fails only
 # above this envelope. A council call has no run budget to protect, and Codex may count reasoning tokens.
 COUNCIL_OUTPUT_ENVELOPE = 32_768
-# One council call per CLI at a time, beside the run's own seats: with Gemini off that keeps the worst case at
-# 2 CLIs x (2 run + 1 council) processes, inside the 3 CLIs x 2 that deploy/session-seats.conf sizes memory for.
+# One council call per CLI at a time, beside the run's own seats: with Codex, Grok and Claude on, the worst case is
+# 3 CLIs x (2 run + 1 council) processes. Council calls are rare; deploy/session-seats.conf's MemoryHigh throttles
+# before MemoryMax, and CLI children carry oom_score_adj 500, so pressure fails one seat, not the worker.
 # A caller waits at most COUNCIL_QUEUE_SECONDS for its turn (well under the app's 480 s), then gets "busy".
 COUNCIL_CONCURRENCY_PER_CLI = 1
 COUNCIL_QUEUE_SECONDS = 90.0
