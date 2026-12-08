@@ -150,7 +150,9 @@ fireworks::accounts/fireworks/models/nemotron-3-ultra-nvfp4
 
 - The Max-pool CLI lane comes first because it costs $0 when it works. The API lane is the same
   family and backs it up.
-- `openai::gpt-6-astra` is removed from the ladder so it can never bill the API.
+- `openai::gpt-6-astra` is removed from the ladder, so no Trinity judge bills the OpenAI API. Catalog `openai::` lanes
+  can still be canaried as fleet seats; on 2026-12-03 none qualified (no API credits, 429). Excluding the provider
+  (`MAXIMALIST_FLEET_EXCLUDE_PROVIDERS`) would also keep them out of seats.
 - With Codex verified, the Trinity is Opus 5.5, GPT-6 Astra and Grok 4.6, and the roster is not
   degraded. Nemotron is the fallback when one of the three fails its judge canary.
 
