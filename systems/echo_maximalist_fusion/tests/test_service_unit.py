@@ -86,3 +86,30 @@ def test_live_smoke_is_bound_to_the_reconstructed_live_contract() -> None:
     assert 'health.get("profile") == "stub"' not in smoke
     assert '"/resume"' in smoke
     assert '"/runs/nope-not-real"' in smoke
+
+
+SESSION_DROP_IN = Path(__file__).resolve().parents[1] / "deploy" / "session-seats.conf"
+
+
+def test_session_seats_drop_in_sizes_memory_and_keeps_the_worker_alive_on_cli_oom() -> None:
+    text = SESSION_DROP_IN.read_text(encoding="utf-8")
+    settings = dict(
+        line.split("=", 1) for line in text.splitlines() if line and not line.startswith(("#", "["))
+    )
+    assert settings["MemoryHigh"] == "2G" and settings["MemoryMax"] == "3G"
+    assert settings["OOMPolicy"] == "continue"
+    environment = dict(
+        line.removeprefix("Environment=").split("=", 1)
+        for line in text.splitlines() if line.startswith("Environment=")
+    )
+    assert environment["MAXIMALIST_SESSION_SEATS"] == "codex,grok,claude,copilot"
+    assert environment["MAXIMALIST_SESSION_COPILOT_BIN"].startswith("/")
+    assert "copilot=gemini-4-neon," in environment["MAXIMALIST_SESSION_MODELS"]
+    assert environment["MAXIMALIST_SESSION_GROK_BIN"].startswith("/")
+    assert environment["MAXIMALIST_SESSION_GROK_HOME"].startswith("/")
+    # Claude seats run a pinned Claude Code (Fable 5.2 needs 2.1.290+); its login reaches the child through HOME.
+    assert environment["MAXIMALIST_SESSION_CLAUDE_BIN"].startswith("/")
+    assert "claude=claude-opus-5-5," in environment["MAXIMALIST_SESSION_MODELS"]
+    assert not {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"} & set(environment)
+    # The base unit stays the certified layout: session seats are only switched on by this drop-in.
+    assert "MAXIMALIST_SESSION" not in UNIT.read_text(encoding="utf-8")

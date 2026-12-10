@@ -83,6 +83,8 @@ Set `FUSION_WORKER_BASE` to the worker's reserved loopback origin (default `http
 
 `MAXIMALIST_CAPABILITY_PROFILE=echo_full_read` is the integration default. Live capability calls use `MAXIMALIST_SDK_BASE_URL` (falling back to the existing `FUSION_GATE_BASE`) and a runtime-only Echo credential reference. Capability scope or availability failures remain visible and degrade independently; they never trigger a fake live fallback.
 
+In the private edition, `SWARM_SESSION_SEATS` (for example `gpt,grok,claude,gemini`) answers those council seats on CLI OAuth logins through the worker's `POST /session/complete`. GPT runs through the Codex CLI's ChatGPT login, Grok through the Grok CLI's login Claude through Claude Code's subscription login and Gemini 4 through GitHub Copilot CLI (Google retired the Gemini CLI's personal login), with the same binary, login and lockdown as the worker's session seats. No metered provider API or browser-held key is used for those seats. The public edition ignores the setting.
+
 ### Recovered Echo Swarm Brain
 
 The HAMMER-recovered sovereign brain is preserved under [`systems/echo_swarm_brain`](systems/echo_swarm_brain) and exposed as a separate fixed-loopback MCP family:
