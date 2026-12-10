@@ -15,6 +15,31 @@ import path from "node:path";
 
 export const OAUTH_SCOPES = ["swarm.read", "swarm.write", "offline_access"];
 
+/**
+ * One bearer admits every MCP tool and plugin route (no clean read/write
+ * tool classification exists), so the only grantable access is read+write
+ * together — consent is normalized to exactly that before the owner is
+ * paged (scripts/oauth-consent-bridge.mjs). Anything less on a code or
+ * token (offline_access alone, swarm.read alone, a legacy record) is not
+ * a usable Swarm grant and fails closed here too.
+ */
+function hasSwarmAccess(scope: string | undefined): boolean {
+  const scopes = new Set(
+    String(scope ?? "")
+      .split(/\s+/)
+      .filter(Boolean),
+  );
+  return scopes.has("swarm.read") && scopes.has("swarm.write");
+}
+
+function hasOfflineAccess(scope: string | undefined): boolean {
+  return new Set(
+    String(scope ?? "")
+      .split(/\s+/)
+      .filter(Boolean),
+  ).has("offline_access");
+}
+
 const TOKENS_FILE =
   process.env.SWARM_OAUTH_TOKENS_FILE || path.join(os.tmpdir(), "swarm_oauth_tokens.json");
 
@@ -95,12 +120,13 @@ export function issueCode(
   code_challenge: string,
   scope: string,
 ): string {
+  if (!hasSwarmAccess(scope)) throw new Error("invalid_scope");
   const code = crypto.randomBytes(24).toString("base64url");
   codes.set(code, {
     client_id,
     redirect_uri,
     code_challenge,
-    scope: scope || OAUTH_SCOPES.join(" "),
+    scope,
     exp: Date.now() + 300_000,
   });
   return code;
@@ -134,8 +160,12 @@ export function exchangeCode(
   if (item.client_id !== client_id) return { error: "invalid_grant" };
   if (item.redirect_uri !== redirect_uri) return { error: "invalid_grant" };
   if (!pkceOk(verifier, item.code_challenge)) return { error: "invalid_grant" };
+  if (!hasSwarmAccess(item.scope)) return { error: "invalid_grant" };
   const access = newToken(client_id, item.scope, 3_600_000, false);
-  const refresh = newToken(client_id, item.scope, 30 * 86_400_000, true);
+  // A refresh token exists only when the owner consented to offline_access.
+  const refresh = hasOfflineAccess(item.scope)
+    ? newToken(client_id, item.scope, 30 * 86_400_000, true)
+    : undefined;
   return { access, refresh, scope: item.scope };
 }
 
@@ -146,14 +176,18 @@ export function refreshToken(
   const t = loadTokens();
   const rec = t[refresh];
   if (!rec || !rec.refresh || rec.exp < Date.now()) return { error: "invalid_grant" };
+  if (!hasSwarmAccess(rec.scope) || !hasOfflineAccess(rec.scope)) return { error: "invalid_grant" };
   const access = newToken(rec.client_id, rec.scope, 3_600_000, false);
   return { access, scope: rec.scope };
 }
 
-/** True iff `tok` is a live, non-refresh access token. Used by the MCP gate. */
+/**
+ * True iff `tok` is a live, non-refresh access token carrying the full
+ * swarm.read+swarm.write grant. Used by the MCP gate.
+ */
 export function validateToken(tok: string | undefined): boolean {
   if (!tok) return false;
   const rec = loadTokens()[tok];
-  if (!rec || rec.refresh) return false;
+  if (!rec || rec.refresh || !hasSwarmAccess(rec.scope)) return false;
   return rec.exp >= Date.now();
 }
