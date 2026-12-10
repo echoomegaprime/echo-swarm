@@ -6,8 +6,22 @@
  * Runs before TanStack Start / the SPA fallback (registered in configureServer),
  * mirroring scripts/app-env-plugin.mjs + the vite.config authPopupPlugin. The
  * token store is loaded via ssrLoadModule so it shares the app's module realm.
+ *
+ * Owner consent runs through the shared ECHO consent store
+ * (scripts/oauth-consent-bridge.mjs): /oauth/authorize queues a pending row,
+ * the lyra-consent-bridge pages the owner on Telegram, and the waiting page
+ * polls until that tap decides. There is no owner-key form and no fallback —
+ * if the shared store is unavailable, authorize fails closed with 503.
  */
-import nodeCrypto from "node:crypto";
+import {
+  ConsentBridgeError,
+  DECIDED_GRACE_SECONDS,
+  claimPending,
+  consentFingerprint,
+  createPending,
+  getPending,
+  normalizeScope,
+} from "./oauth-consent-bridge.mjs";
 
 export function oauthAutoRegisterPlugin() {
   return {
@@ -115,69 +129,177 @@ export function oauthAutoRegisterPlugin() {
             }
             return;
           }
-          if ((method === "GET" || method === "POST") && pathOnly === "/oauth/authorize") {
-            // Owner consent gate: a code is only issued after the operator proves
-            // possession of SWARM_MCP_TOKEN. Fails closed when it is unset.
-            let q = new URL(rawUrl, origin).searchParams;
-            let ownerKey = "";
-            if (method === "POST") {
-              q = new URLSearchParams(await readBody(req));
-              ownerKey = (q.get("owner_key") || "").trim();
-            }
-            const client_id = q.get("client_id");
-            const redirect_uri = q.get("redirect_uri");
-            const challenge = q.get("code_challenge");
-            const state = q.get("state") || "";
-            const scope = q.get("scope") || "";
-            const client = store.getClient(client_id);
-            if (
-              !client ||
-              !redirect_uri ||
-              !client.redirect_uris.includes(redirect_uri) ||
-              !store.redirectAllowed(redirect_uri) ||
-              !challenge
-            ) {
-              sendJson(res, 400, { error: "invalid_request" });
+          if (pathOnly === "/oauth/authorize") {
+            // GET only. The old owner-key POST is gone on purpose: nothing a
+            // browser can submit here approves a request — the owner's
+            // Telegram tap, recorded on the shared pending row, is the only
+            // decision path.
+            if (method !== "GET") {
+              res.setHeader("allow", "GET");
+              sendJson(res, 405, { error: "method_not_allowed" });
               return;
             }
-            const expected = String(process.env.SWARM_MCP_TOKEN || "").trim();
-            if (expected.length < 16) {
-              sendJson(res, 503, { error: "owner_consent_unconfigured" });
-              return;
-            }
-            const a = Buffer.from(ownerKey, "utf8");
-            const b = Buffer.from(expected, "utf8");
-            const consented =
-              method === "POST" && a.length === b.length && nodeCrypto.timingSafeEqual(a, b);
-            if (!consented) {
-              const esc = (v) =>
-                String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-              const hidden = ["response_type", "client_id", "redirect_uri", "code_challenge", "code_challenge_method", "state", "scope", "resource"]
-                .map((k) => `<input type="hidden" name="${k}" value="${esc(q.get(k))}">`)
-                .join("");
-              const bad = method === "POST";
-              res.statusCode = bad ? 401 : 200;
-              res.setHeader("content-type", "text/html; charset=utf-8");
+            const q = new URL(rawUrl, origin).searchParams;
+            const esc = (v) =>
+              String(v ?? "").replace(
+                /[&<>"']/g,
+                (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+              );
+            const redirect = (location) => {
+              res.statusCode = 302;
+              res.setHeader("location", location);
               res.setHeader("cache-control", "no-store");
-              res.setHeader("x-frame-options", "DENY");
-              res.setHeader("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
-              res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Echo Swarm</title>
-<style>body{font-family:system-ui,sans-serif;max-width:440px;margin:10vh auto;padding:0 16px;color:#111}input[type=password]{width:100%;padding:10px;font-size:15px;box-sizing:border-box}button{margin-top:12px;padding:10px 18px;font-size:15px}.e{color:#b00020}code{word-break:break-all}</style></head>
-<body><h2>Authorize Echo Swarm</h2><p>Client <code>${esc(client_id)}</code> requests <code>${esc(scope || "swarm.read swarm.write")}</code>.</p>
-<p>Redirect: <code>${esc(redirect_uri)}</code></p>${bad ? '<p class="e">Owner key rejected.</p>' : ""}
-<form method="post" action="/oauth/authorize">${hidden}<label>Owner key<br><input type="password" name="owner_key" autocomplete="current-password" autofocus required></label><br><button type="submit">Approve</button></form></body></html>`);
+              res.setHeader("referrer-policy", "no-referrer");
+              res.end();
+            };
+            try {
+              const requestId = q.get("request_id");
+              if (requestId) {
+                // Poll a queued request. Everything needed to finish lives
+                // on the row, so this survives a service restart that lost
+                // the in-memory DCR client.
+                const row = getPending(requestId);
+                if (!row) {
+                  sendJson(res, 404, { error: "consent_not_found" });
+                  return;
+                }
+                const now = Math.floor(Date.now() / 1000);
+                if (row.completed_at !== null && row.completed_at !== undefined) {
+                  sendJson(res, 409, { error: "consent_already_completed" });
+                  return;
+                }
+                if (row.status === "pending" && now <= row.expires_at) {
+                  // No script, no form: a meta refresh re-polls this URL.
+                  // `default-src 'none'` does not block meta refresh, and
+                  // the request id never appears in the page body.
+                  res.statusCode = 200;
+                  res.setHeader("content-type", "text/html; charset=utf-8");
+                  res.setHeader("cache-control", "no-store");
+                  res.setHeader("x-frame-options", "DENY");
+                  res.setHeader("x-content-type-options", "nosniff");
+                  res.setHeader("referrer-policy", "no-referrer");
+                  res.setHeader(
+                    "content-security-policy",
+                    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                  );
+                  res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="3"><title>Authorize Echo Swarm</title>
+<style>body{font-family:system-ui,sans-serif;max-width:440px;margin:10vh auto;padding:0 16px;color:#111}code{word-break:break-all}</style></head>
+<body><h2>Authorize Echo Swarm</h2><p>Waiting for the owner to approve this request on <strong>Telegram</strong>. This page checks again automatically — leave it open.</p>
+<p>Client <code>${esc(row.client_id)}</code> requests <code>${esc(row.scope)}</code>.</p>
+<p>Redirect: <code>${esc(row.redirect_uri)}</code></p>
+<p>Request fingerprint: <code>${esc(consentFingerprint(row.handle))}</code> — it must match the Telegram prompt.</p></body></html>`);
+                  return;
+                }
+                if (row.status !== "approved" && row.status !== "denied") {
+                  // Expired pending, or a status this service never writes.
+                  sendJson(res, row.status === "pending" || row.status === "expired" ? 410 : 400, {
+                    error:
+                      row.status === "pending" || row.status === "expired"
+                        ? "consent_expired"
+                        : "invalid_request",
+                  });
+                  return;
+                }
+                if (now > row.expires_at + DECIDED_GRACE_SECONDS) {
+                  sendJson(res, 410, { error: "consent_expired" });
+                  return;
+                }
+                // One-shot: the atomic claim wins or loses before any code
+                // exists, and a row that fails revalidation stays claimed.
+                const claimed = claimPending(requestId);
+                if (!claimed) {
+                  sendJson(res, 409, { error: "consent_already_completed" });
+                  return;
+                }
+                const scope = claimed.scope
+                  ? normalizeScope(claimed.scope, store.OAUTH_SCOPES, "")
+                  : null;
+                if (
+                  !store.redirectAllowed(claimed.redirect_uri) ||
+                  !scope ||
+                  !claimed.code_challenge
+                ) {
+                  sendJson(res, 400, { error: "invalid_request" });
+                  return;
+                }
+                const loc = new URL(claimed.redirect_uri);
+                if (claimed.status === "denied") {
+                  loc.searchParams.set("error", "access_denied");
+                } else {
+                  loc.searchParams.set(
+                    "code",
+                    store.issueCode(
+                      claimed.client_id,
+                      claimed.redirect_uri,
+                      claimed.code_challenge,
+                      scope,
+                    ),
+                  );
+                }
+                if (claimed.state) loc.searchParams.set("state", claimed.state);
+                redirect(loc.toString());
+                return;
+              }
+
+              // Fresh authorize: validate exactly as before (registered
+              // client, exact registered redirect still on the allowlist,
+              // PKCE challenge), plus the parameters discovery advertises.
+              const client_id = q.get("client_id");
+              const redirect_uri = q.get("redirect_uri");
+              const challenge = q.get("code_challenge");
+              const client = store.getClient(client_id);
+              if (
+                !client ||
+                !redirect_uri ||
+                !client.redirect_uris.includes(redirect_uri) ||
+                !store.redirectAllowed(redirect_uri) ||
+                !challenge
+              ) {
+                sendJson(res, 400, { error: "invalid_request" });
+                return;
+              }
+              const responseType = q.get("response_type");
+              if (responseType !== null && responseType !== "code") {
+                sendJson(res, 400, { error: "unsupported_response_type" });
+                return;
+              }
+              const challengeMethod = q.get("code_challenge_method");
+              if (challengeMethod !== null && challengeMethod !== "S256") {
+                sendJson(res, 400, { error: "invalid_request" });
+                return;
+              }
+              const scope = normalizeScope(q.get("scope"), store.OAUTH_SCOPES);
+              if (!scope) {
+                sendJson(res, 400, { error: "invalid_scope" });
+                return;
+              }
+              const resource = origin + "/api/plugin/mcp";
+              const requestedResource = q.get("resource");
+              if (requestedResource !== null && requestedResource !== resource) {
+                sendJson(res, 400, { error: "invalid_target" });
+                return;
+              }
+              const pending = createPending({
+                client_id,
+                redirect_uri,
+                scope,
+                resource,
+                code_challenge: challenge,
+                state: q.get("state") || "",
+                user_agent: req.headers["user-agent"] ?? "",
+              });
+              redirect(`/oauth/authorize?request_id=${encodeURIComponent(pending.request_id)}`);
               return;
+            } catch (err) {
+              if (err instanceof ConsentBridgeError) {
+                // 503 store unavailable / 429 limits: fail closed, no code,
+                // no owner-key fallback.
+                console.error("[swarm:oauth] consent bridge:", err.code, err.cause ?? "");
+                sendJson(res, err.status, { error: err.code });
+                return;
+              }
+              throw err;
             }
-            const code = store.issueCode(client_id, redirect_uri, challenge, scope);
-            const loc = new URL(redirect_uri);
-            loc.searchParams.set("code", code);
-            if (state) loc.searchParams.set("state", state);
-            res.statusCode = 302;
-            res.setHeader("location", loc.toString());
-            res.setHeader("cache-control", "no-store");
-            cors(res);
-            res.end();
-            return;
           }
           if (method === "POST" && pathOnly === "/oauth/token") {
             const form = new URLSearchParams(await readBody(req));
