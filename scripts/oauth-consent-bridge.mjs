@@ -25,6 +25,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 
 export const CONSENT_SOURCE = "echo-swarm";
 export const CONSENT_CLIENT_NAME = "Echo Swarm";
@@ -37,9 +38,40 @@ export const PENDING_TTL_SECONDS = 900;
  * little late still finishes, without keeping approvals alive indefinitely.
  */
 export const DECIDED_GRACE_SECONDS = 300;
-export const MAX_PENDING_TOTAL = 32;
-export const MAX_PENDING_PER_CLIENT = 3;
+/**
+ * Live-pending caps. DCR is unauthenticated, so these only bound the blast
+ * radius of queue flooding / Telegram spam (at most 8 prompts and a 900s
+ * lockout per wave); they cannot tell the owner from an attacker. There is
+ * deliberately no per-redirect_uri cap: every legitimate client of a given
+ * provider shares one exact callback (e.g. Meta Hatch), so such a cap would
+ * let a handful of spam rows lock out that provider while slots remained.
+ */
+export const MAX_PENDING_TOTAL = 8;
+export const MAX_PENDING_PER_CLIENT = 2;
 export const DEFAULT_SCOPE = "swarm.read swarm.write";
+export const DEFAULT_PUBLIC_ORIGIN = "https://swarm-app.echo-op.com";
+export const CONSENT_RESOURCE_PATH = "/api/plugin/mcp";
+export const MAX_STATE_LENGTH = 512;
+export const BUSY_TIMEOUT_MS = 1000;
+
+const SWARM_SCOPES = ["swarm.read", "swarm.write"];
+/** The only scopes a queued/granted Swarm request may carry (see normalizeScope). */
+const GRANTED_SCOPES = new Set([DEFAULT_SCOPE, `${DEFAULT_SCOPE} offline_access`]);
+// S256 challenge: base64url(sha256) is exactly 43 chars, no padding.
+const CODE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+const CLIENT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function isValidCodeChallenge(value) {
+  return CODE_CHALLENGE_RE.test(String(value ?? ""));
+}
+
+export function isValidState(value) {
+  return String(value ?? "").length <= MAX_STATE_LENGTH;
+}
+
+export function isValidClientId(value) {
+  return CLIENT_ID_RE.test(String(value ?? ""));
+}
 
 const REQUEST_ID_RE = /^echo_req_[A-Za-z0-9_-]{32}$/;
 
@@ -96,21 +128,78 @@ export function consentFingerprint(handle) {
 }
 
 /**
- * Validate a requested scope string against the allowed set.
- * Empty/absent falls back to `fallback`; duplicates collapse (first-seen
- * order). Returns the normalized space-joined scope, or null if any scope
- * is not allowed (or nothing usable remains).
+ * Validate a requested scope string against the allowed set and return the
+ * scope that will ACTUALLY be granted, or null.
+ *
+ * Downstream, one OAuth bearer admits every MCP tool plus the swarm/stream
+ * plugin routes, and the tools carry no clean read/write classification
+ * (swarm_brief/swarm_ping are unannotated, swarm_convene is readOnlyHint yet
+ * runs live models, maximalist/brain mix stateful and inference tools) — so
+ * per-tool enforcement would be a guess, not a boundary. Instead the queued
+ * scope is made truthful: any accepted request is normalized to
+ * `swarm.read swarm.write` (plus `offline_access` only if requested, which
+ * is also the only case a refresh token is minted). That guarantees the
+ * novel `swarm.*` scopes the bridge holds for an owner tap are always on the
+ * row, and the Telegram prompt never understates access — a `swarm.read`-only
+ * request is shown to the owner as the read+write it would really grant.
+ * A request with no `swarm.*` scope at all (e.g. `offline_access` alone) is
+ * rejected. Empty/absent falls back to `fallback`.
  */
 export function normalizeScope(requested, allowedScopes, fallback = DEFAULT_SCOPE) {
   const allowed = new Set(allowedScopes ?? []);
   const raw = String(requested ?? "").trim() || String(fallback ?? "").trim();
   if (!raw) return null;
-  const scopes = [];
+  const scopes = new Set();
   for (const scope of raw.split(/\s+/)) {
     if (!allowed.has(scope)) return null;
-    if (!scopes.includes(scope)) scopes.push(scope);
+    scopes.add(scope);
   }
-  return scopes.length ? scopes.join(" ") : null;
+  if (!SWARM_SCOPES.some((scope) => scopes.has(scope))) return null;
+  if (!SWARM_SCOPES.every((scope) => allowed.has(scope))) return null;
+  return scopes.has("offline_access") ? `${DEFAULT_SCOPE} offline_access` : DEFAULT_SCOPE;
+}
+
+/**
+ * A stored row's scope, only if it is already exactly a granted scope.
+ * Claim-time revalidation must never re-normalize (that would silently
+ * upgrade a row the owner saw as something else).
+ */
+export function grantedScope(scope) {
+  const value = String(scope ?? "");
+  return GRANTED_SCOPES.has(value) ? value : null;
+}
+
+/**
+ * The consent resource, pinned to the configured public origin
+ * (`SWARM_PUBLIC_ORIGIN`, else the app's existing `ECHO_PUBLIC_BASE_URL`,
+ * else the production origin) — never to request headers, so a spoofed
+ * x-forwarded-host/proto cannot put another origin's resource on the shared
+ * row. A malformed configured origin fails closed with 503.
+ */
+export function pinnedConsentResource(options = {}) {
+  const configured = String(
+    options.publicOrigin ||
+      process.env.SWARM_PUBLIC_ORIGIN ||
+      process.env.ECHO_PUBLIC_BASE_URL ||
+      DEFAULT_PUBLIC_ORIGIN,
+  ).trim();
+  let url;
+  try {
+    url = new URL(configured);
+  } catch (err) {
+    throw unavailable(err);
+  }
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.username ||
+    url.password ||
+    (url.pathname && url.pathname !== "/") ||
+    url.search ||
+    url.hash
+  ) {
+    throw unavailable(new Error("configured public origin must be a bare http(s) origin"));
+  }
+  return url.origin + CONSENT_RESOURCE_PATH;
 }
 
 export function consentDbPath(options = {}) {
@@ -138,8 +227,15 @@ function openConsentDb(options) {
   }
   let db;
   try {
-    db = new DatabaseSync(dbPath);
-    db.exec("PRAGMA busy_timeout = 5000");
+    // mode=rw: SQLite itself refuses to create a missing file, so the
+    // stat-then-open window cannot leave an empty database behind if the
+    // shared store vanishes between the check and the open.
+    const uri = pathToFileURL(path.resolve(dbPath));
+    uri.searchParams.set("mode", "rw");
+    db = new DatabaseSync(uri.href);
+    // Synchronous API: keep the worst-case event-loop block under lock
+    // contention short; the waiting page simply polls again.
+    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     const columns = new Set(
       db
         .prepare("PRAGMA table_info(pending)")
@@ -196,7 +292,7 @@ function immediateTransaction(db, fn) {
 /**
  * Create a pending consent row for a validated authorize request and return
  * the opaque request id the browser polls with. Limits count only this
- * service's live pendings (32 total, 3 per client) and are checked inside
+ * service's live pendings (8 total, 2 per client) and are checked inside
  * the same IMMEDIATE transaction as the insert, so concurrent requests
  * cannot race past them. Expired Swarm pendings are marked expired first;
  * other surfaces' rows are never touched.
@@ -212,7 +308,14 @@ export function createPending(input, options = {}) {
   const scope = String(input?.scope ?? "");
   const resource = String(input?.resource ?? "");
   const codeChallenge = String(input?.code_challenge ?? "");
-  if (!clientId || !redirectUri || !scope || !resource || !codeChallenge) {
+  if (
+    !isValidClientId(clientId) ||
+    !redirectUri ||
+    !scope ||
+    !resource ||
+    !isValidCodeChallenge(codeChallenge) ||
+    !isValidState(input?.state ?? "")
+  ) {
     throw new ConsentBridgeError(400, "invalid_request");
   }
   const now = nowSeconds(options);

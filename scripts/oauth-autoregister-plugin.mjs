@@ -20,7 +20,12 @@ import {
   consentFingerprint,
   createPending,
   getPending,
+  grantedScope,
+  isValidClientId,
+  isValidCodeChallenge,
+  isValidState,
   normalizeScope,
+  pinnedConsentResource,
 } from "./oauth-consent-bridge.mjs";
 
 export function oauthAutoRegisterPlugin() {
@@ -32,7 +37,9 @@ export function oauthAutoRegisterPlugin() {
         const host = String(
           req.headers["x-forwarded-host"] ?? req.headers.host ?? "swarm-app.echo-op.com",
         );
-        const proto = String(req.headers["x-forwarded-proto"] ?? "https").split(",")[0].trim();
+        const proto = String(req.headers["x-forwarded-proto"] ?? "https")
+          .split(",")[0]
+          .trim();
         return `${proto}://${host}`;
       };
       const cors = (res) => {
@@ -67,7 +74,7 @@ export function oauthAutoRegisterPlugin() {
             return;
           }
           const method = (req.method ?? "GET").toUpperCase();
-          if (method === "OPTIONS") {
+          if (method === "OPTIONS" && pathOnly !== "/oauth/authorize") {
             res.statusCode = 204;
             cors(res);
             res.end();
@@ -139,7 +146,7 @@ export function oauthAutoRegisterPlugin() {
               sendJson(res, 405, { error: "method_not_allowed" });
               return;
             }
-            const q = new URL(rawUrl, origin).searchParams;
+            const q = new URL(rawUrl, "https://swarm.invalid").searchParams;
             const esc = (v) =>
               String(v ?? "").replace(
                 /[&<>"']/g,
@@ -211,13 +218,17 @@ export function oauthAutoRegisterPlugin() {
                   sendJson(res, 409, { error: "consent_already_completed" });
                   return;
                 }
-                const scope = claimed.scope
-                  ? normalizeScope(claimed.scope, store.OAUTH_SCOPES, "")
-                  : null;
+                // Exact revalidation: the row must still name this service's
+                // pinned resource and carry an already-granted scope (never
+                // re-normalized, which could upgrade what the owner saw).
+                const scope = grantedScope(claimed.scope);
                 if (
+                  claimed.resource !== pinnedConsentResource() ||
                   !store.redirectAllowed(claimed.redirect_uri) ||
                   !scope ||
-                  !claimed.code_challenge
+                  !isValidClientId(claimed.client_id) ||
+                  !isValidCodeChallenge(claimed.code_challenge) ||
+                  !isValidState(claimed.state)
                 ) {
                   sendJson(res, 400, { error: "invalid_request" });
                   return;
@@ -273,7 +284,9 @@ export function oauthAutoRegisterPlugin() {
                 sendJson(res, 400, { error: "invalid_scope" });
                 return;
               }
-              const resource = origin + "/api/plugin/mcp";
+              // Pinned to the configured public origin, never to the
+              // request's forwarded headers (see pinnedConsentResource).
+              const resource = pinnedConsentResource();
               const requestedResource = q.get("resource");
               if (requestedResource !== null && requestedResource !== resource) {
                 sendJson(res, 400, { error: "invalid_target" });
@@ -325,7 +338,10 @@ export function oauthAutoRegisterPlugin() {
               return;
             }
             if (gt === "refresh_token") {
-              const r = store.refreshToken(form.get("refresh_token") || "", form.get("client_id") || "");
+              const r = store.refreshToken(
+                form.get("refresh_token") || "",
+                form.get("client_id") || "",
+              );
               if (r.error) {
                 sendJson(res, 400, { error: r.error });
                 return;

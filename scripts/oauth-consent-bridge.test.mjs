@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,8 +12,12 @@ process.env.SWARM_OAUTH_TOKENS_FILE = path.join(
   os.tmpdir(),
   `swarm-oauth-consent-test-${process.pid}.json`,
 );
+// Resource pinning is tested against explicit env, never the ambient one.
+delete process.env.SWARM_PUBLIC_ORIGIN;
+delete process.env.ECHO_PUBLIC_BASE_URL;
 
 const {
+  BUSY_TIMEOUT_MS,
   ConsentBridgeError,
   DECIDED_GRACE_SECONDS,
   MAX_PENDING_PER_CLIENT,
@@ -22,8 +27,10 @@ const {
   consentFingerprint,
   createPending,
   getPending,
+  grantedScope,
   handleForRequestId,
   normalizeScope,
+  pinnedConsentResource,
 } = await import("./oauth-consent-bridge.mjs");
 const { oauthAutoRegisterPlugin } = await import("./oauth-autoregister-plugin.mjs");
 // The real store (Node >= 22.18 strips TypeScript types natively), handed to
@@ -131,7 +138,7 @@ function pluginHandler() {
 }
 const handler = pluginHandler();
 
-async function call(dbPath, url, { method = "GET" } = {}) {
+async function call(dbPath, url, { method = "GET", headers = {} } = {}) {
   const previous = process.env.SWARM_CONSENT_DB;
   process.env.SWARM_CONSENT_DB = dbPath;
   try {
@@ -142,6 +149,7 @@ async function call(dbPath, url, { method = "GET" } = {}) {
         host: "swarm-app.echo-op.com",
         "x-forwarded-proto": "https",
         "user-agent": "consent-test",
+        ...headers,
       },
       on: () => {},
     };
@@ -238,6 +246,9 @@ describe("oauth consent bridge module", () => {
   });
 
   it("enforces per-client and total live-pending limits with 429", (t) => {
+    assert.equal(MAX_PENDING_TOTAL, 8);
+    assert.equal(MAX_PENDING_PER_CLIENT, 2);
+    assert.equal(BUSY_TIMEOUT_MS, 1000);
     const dbPath = tempDb(t);
     for (let i = 0; i < MAX_PENDING_PER_CLIENT; i++) createPending(input(), { dbPath });
     assertBridgeError(() => createPending(input(), { dbPath }), 429, "temporarily_unavailable");
@@ -257,8 +268,8 @@ describe("oauth consent bridge module", () => {
     const dbPath = tempDb(t);
     const past = now() - PENDING_TTL_SECONDS - 10;
     const stale = createPending(input(), { dbPath, now: past });
-    createPending(input(), { dbPath, now: past });
-    createPending(input(), { dbPath, now: past });
+    createPending(input({ client_id: "stale-2" }), { dbPath, now: past });
+    createPending(input({ client_id: "stale-3" }), { dbPath, now: past });
     // A stale row from another surface sharing the database.
     const db = new DatabaseSync(dbPath);
     db.prepare("UPDATE pending SET source = 'other-surface' WHERE handle = ?").run(stale.handle);
@@ -343,16 +354,154 @@ describe("oauth consent bridge module", () => {
     assert.equal(getPending("echo_req_" + "a".repeat(32), { dbPath }), null);
   });
 
-  it("normalizes scopes: default, dedupe, subset-only", () => {
+  it("normalizes scopes to the access actually granted", () => {
     assert.equal(normalizeScope(null, store.OAUTH_SCOPES), "swarm.read swarm.write");
     assert.equal(normalizeScope("  ", store.OAUTH_SCOPES), "swarm.read swarm.write");
+    // Any swarm.* request grants read+write downstream, so that is what the
+    // row (and the Telegram prompt) must say — in canonical order.
+    assert.equal(normalizeScope("swarm.read", store.OAUTH_SCOPES), "swarm.read swarm.write");
+    assert.equal(normalizeScope("swarm.write", store.OAUTH_SCOPES), "swarm.read swarm.write");
     assert.equal(
       normalizeScope("swarm.write swarm.read swarm.write offline_access", store.OAUTH_SCOPES),
-      "swarm.write swarm.read offline_access",
+      "swarm.read swarm.write offline_access",
     );
+    assert.equal(
+      normalizeScope("swarm.read offline_access", store.OAUTH_SCOPES),
+      "swarm.read swarm.write offline_access",
+    );
+    // No swarm.* scope: nothing for the bridge to hold on, nothing to grant.
+    assert.equal(normalizeScope("offline_access", store.OAUTH_SCOPES), null);
     assert.equal(normalizeScope("swarm.read admin", store.OAUTH_SCOPES), null);
     assert.equal(normalizeScope("swarm.admin", store.OAUTH_SCOPES), null);
     assert.equal(normalizeScope("", store.OAUTH_SCOPES, ""), null);
+    // Claim-time: only an already-granted scope passes, never an upgrade.
+    assert.equal(grantedScope("swarm.read swarm.write"), "swarm.read swarm.write");
+    assert.equal(
+      grantedScope("swarm.read swarm.write offline_access"),
+      "swarm.read swarm.write offline_access",
+    );
+    for (const bad of ["swarm.read", "offline_access", "swarm.write swarm.read", "", null]) {
+      assert.equal(grantedScope(bad), null, String(bad));
+    }
+  });
+
+  it("pins the consent resource to the configured public origin", (t) => {
+    assert.equal(pinnedConsentResource(), RESOURCE);
+    process.env.ECHO_PUBLIC_BASE_URL = "https://echo.example.com/";
+    t.after(() => {
+      delete process.env.ECHO_PUBLIC_BASE_URL;
+      delete process.env.SWARM_PUBLIC_ORIGIN;
+    });
+    assert.equal(pinnedConsentResource(), "https://echo.example.com/api/plugin/mcp");
+    process.env.SWARM_PUBLIC_ORIGIN = "https://swarm.example.com";
+    assert.equal(pinnedConsentResource(), "https://swarm.example.com/api/plugin/mcp");
+    for (const bad of [
+      "not a url",
+      "https://x.example/path",
+      "ftp://x.example",
+      "https://u:p@x.example",
+    ]) {
+      process.env.SWARM_PUBLIC_ORIGIN = bad;
+      assertBridgeError(() => pinnedConsentResource(), 503, "consent_unavailable");
+    }
+  });
+
+  it("rejects malformed challenge, state, and client id before queueing", (t) => {
+    const dbPath = tempDb(t);
+    for (const overrides of [
+      { code_challenge: "short" },
+      { code_challenge: "a".repeat(42) + "=" },
+      { code_challenge: "a".repeat(44) },
+      { state: "s".repeat(513) },
+      { client_id: "has space" },
+      { client_id: "c".repeat(129) },
+    ]) {
+      assertBridgeError(() => createPending(input(overrides), { dbPath }), 400, "invalid_request");
+    }
+    assert.equal(rowCount(dbPath), 0);
+    assert.ok(createPending(input({ state: "s".repeat(512) }), { dbPath }).request_id);
+  });
+
+  it("token store: full scope only, refresh only with offline_access", () => {
+    for (const scope of ["offline_access", "swarm.read", "swarm.write", ""]) {
+      assert.throws(() => store.issueCode("c", REDIRECT, CHALLENGE, scope), /invalid_scope/);
+    }
+    // Hand-written (e.g. legacy) token records lacking the full grant are dead.
+    const file = process.env.SWARM_OAUTH_TOKENS_FILE;
+    const tokens = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+    const live = Date.now() + 3_600_000;
+    Object.assign(tokens, {
+      "read-only-token": { exp: live, scope: "swarm.read", client_id: "c", refresh: false },
+      "offline-only-token": { exp: live, scope: "offline_access", client_id: "c", refresh: false },
+      "full-token": { exp: live, scope: "swarm.read swarm.write", client_id: "c", refresh: false },
+      "refresh-no-offline": {
+        exp: live,
+        scope: "swarm.read swarm.write",
+        client_id: "c",
+        refresh: true,
+      },
+    });
+    fs.writeFileSync(file, JSON.stringify(tokens));
+    assert.equal(store.validateToken("read-only-token"), false);
+    assert.equal(store.validateToken("offline-only-token"), false);
+    assert.equal(store.validateToken("full-token"), true);
+    assert.equal(store.refreshToken("refresh-no-offline", "c").error, "invalid_grant");
+  });
+
+  it("two processes racing one decided row: exactly one claims it", async (t) => {
+    const dbPath = tempDb(t);
+    const created = createPending(input(), { dbPath });
+    decide(dbPath, created.handle, "approved");
+    const dir = path.dirname(dbPath);
+    const go = path.join(dir, "go");
+    const bridge = new URL("./oauth-consent-bridge.mjs", import.meta.url).href;
+    const child = `
+      import fs from "node:fs";
+      const { claimPending } = await import(process.env.BRIDGE);
+      fs.writeFileSync(process.env.READY, "");
+      const deadline = Date.now() + 15000;
+      while (!fs.existsSync(process.env.GO)) {
+        if (Date.now() > deadline) throw new Error("no go signal");
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const row = claimPending(process.env.REQUEST_ID, { dbPath: process.env.DB });
+      console.log(JSON.stringify({ claimed: Boolean(row) }));
+    `;
+    const racers = [0, 1].map((i) => {
+      const ready = path.join(dir, `ready-${i}`);
+      const proc = spawn(process.execPath, ["--input-type=module", "-e", child], {
+        env: {
+          ...process.env,
+          BRIDGE: bridge,
+          DB: dbPath,
+          REQUEST_ID: created.request_id,
+          READY: ready,
+          GO: go,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      proc.stdout.on("data", (d) => (out += d));
+      proc.stderr.on("data", (d) => (err += d));
+      return {
+        ready,
+        done: new Promise((resolve) => proc.on("close", (code) => resolve({ code, out, err }))),
+      };
+    });
+    const deadline = Date.now() + 15000;
+    while (!racers.every((r) => fs.existsSync(r.ready))) {
+      assert.ok(Date.now() < deadline, "racers never became ready");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    fs.writeFileSync(go, "");
+    const results = await Promise.all(racers.map((r) => r.done));
+    for (const r of results) assert.equal(r.code, 0, r.err);
+    assert.deepEqual(
+      results.map((r) => JSON.parse(r.out).claimed).sort(),
+      [false, true],
+      "exactly one process wins the claim",
+    );
   });
 });
 
@@ -407,6 +556,7 @@ describe("oauth authorize through the consent bridge (plugin)", () => {
     const client = store.registerClient([REDIRECT]);
     const start = await call(dbPath, authorizeUrl(client.client_id, { scope: "swarm.read" }));
     const requestId = new URL(start.headers.location, "https://x").searchParams.get("request_id");
+    assert.equal(getPending(requestId, { dbPath }).scope, "swarm.read swarm.write");
     decide(dbPath, handleForRequestId(requestId), "approved");
 
     const res = await call(dbPath, `/oauth/authorize?request_id=${requestId}`);
@@ -418,8 +568,12 @@ describe("oauth authorize through the consent bridge (plugin)", () => {
     assert.ok(code);
     const exchanged = store.exchangeCode(code, VERIFIER, REDIRECT, client.client_id);
     assert.equal(exchanged.error, undefined);
-    assert.equal(exchanged.scope, "swarm.read");
+    // swarm.read was queued as the read+write it really grants, and with no
+    // offline_access there is no refresh token.
+    assert.equal(exchanged.scope, "swarm.read swarm.write");
     assert.ok(exchanged.access);
+    assert.equal(exchanged.refresh, undefined);
+    assert.equal(store.validateToken(exchanged.access), true);
 
     const again = await call(dbPath, `/oauth/authorize?request_id=${requestId}`);
     assert.equal(again.statusCode, 409);
@@ -513,6 +667,24 @@ describe("oauth authorize through the consent bridge (plugin)", () => {
     const res2 = await call(dbPath, `/oauth/authorize?request_id=${badRedirect.request_id}`);
     assert.equal(res2.statusCode, 400);
     assert.equal(res2.headers.location, undefined);
+
+    // A row naming another origin's resource, or a scope short of the full
+    // grant, never becomes a code — and is never upgraded at claim time.
+    const badResource = createPending(
+      input({ client_id: "y", resource: "https://evil.example/api/plugin/mcp" }),
+      { dbPath },
+    );
+    decide(dbPath, badResource.handle, "approved");
+    const res3 = await call(dbPath, `/oauth/authorize?request_id=${badResource.request_id}`);
+    assert.equal(res3.statusCode, 400);
+    assert.equal(res3.headers.location, undefined);
+    assert.notEqual(readRow(dbPath, badResource.handle).completed_at, null, "stays claimed");
+
+    const readOnly = createPending(input({ client_id: "z", scope: "swarm.read" }), { dbPath });
+    decide(dbPath, readOnly.handle, "approved");
+    const res4 = await call(dbPath, `/oauth/authorize?request_id=${readOnly.request_id}`);
+    assert.equal(res4.statusCode, 400);
+    assert.equal(res4.headers.location, undefined);
   });
 
   it("rejects bad authorize parameters before queueing anything", async (t) => {
@@ -533,6 +705,9 @@ describe("oauth authorize through the consent bridge (plugin)", () => {
       ],
       [authorizeUrl(client.client_id, { code_challenge_method: "plain" }), 400, "invalid_request"],
       [authorizeUrl(client.client_id, { scope: "swarm.read admin" }), 400, "invalid_scope"],
+      [authorizeUrl(client.client_id, { scope: "offline_access" }), 400, "invalid_scope"],
+      [authorizeUrl(client.client_id, { code_challenge: "not-s256" }), 400, "invalid_request"],
+      [authorizeUrl(client.client_id, { state: "s".repeat(513) }), 400, "invalid_request"],
       [
         authorizeUrl(client.client_id, { resource: "https://swarm-app.echo-op.com/api/other" }),
         400,
@@ -573,6 +748,66 @@ describe("oauth authorize through the consent bridge (plugin)", () => {
     assert.equal(res.headers.allow, "GET");
     assert.equal(res.headers.location, undefined);
     assert.equal(rowCount(dbPath), 0);
+
+    const options = await call(dbPath, authorizeUrl(client.client_id), { method: "OPTIONS" });
+    assert.equal(options.statusCode, 405, "no CORS-preflight exception on authorize");
+    assert.equal(rowCount(dbPath), 0);
+  });
+
+  it("spoofed forwarded host cannot move the pinned resource", async (t) => {
+    const dbPath = tempDb(t);
+    const client = store.registerClient([REDIRECT]);
+    const spoofed = {
+      host: "evil.example",
+      "x-forwarded-host": "evil.example",
+      "x-forwarded-proto": "http",
+    };
+
+    const rejected = await call(
+      dbPath,
+      authorizeUrl(client.client_id, { resource: "http://evil.example/api/plugin/mcp" }),
+      { headers: spoofed },
+    );
+    assert.equal(rejected.statusCode, 400);
+    assert.equal(JSON.parse(rejected.body).error, "invalid_target");
+    assert.equal(rowCount(dbPath), 0);
+
+    const queued = await call(dbPath, authorizeUrl(client.client_id), { headers: spoofed });
+    assert.equal(queued.statusCode, 302);
+    const requestId = new URL(queued.headers.location, "https://x").searchParams.get("request_id");
+    assert.equal(getPending(requestId, { dbPath }).resource, RESOURCE);
+  });
+
+  it("the owner's live request works end to end, refresh included", async (t) => {
+    const dbPath = tempDb(t);
+    const metaRedirect = "https://agent.meta.ai/api/hatch/oauth/callback";
+    const client = store.registerClient([metaRedirect]);
+    const start = await call(
+      dbPath,
+      authorizeUrl(client.client_id, {
+        redirect_uri: metaRedirect,
+        scope: "swarm.read swarm.write offline_access",
+        resource: RESOURCE,
+      }),
+    );
+    assert.equal(start.statusCode, 302);
+    const requestId = new URL(start.headers.location, "https://x").searchParams.get("request_id");
+    const row = getPending(requestId, { dbPath });
+    assert.equal(row.scope, "swarm.read swarm.write offline_access");
+    assert.equal(row.resource, RESOURCE);
+    decide(dbPath, row.handle, "approved");
+
+    const res = await call(dbPath, `/oauth/authorize?request_id=${requestId}`);
+    assert.equal(res.statusCode, 302);
+    const code = new URL(res.headers.location).searchParams.get("code");
+    const exchanged = store.exchangeCode(code, VERIFIER, metaRedirect, client.client_id);
+    assert.equal(exchanged.error, undefined);
+    assert.equal(exchanged.scope, "swarm.read swarm.write offline_access");
+    assert.ok(exchanged.refresh, "offline_access mints a refresh token");
+    assert.equal(store.validateToken(exchanged.access), true);
+    const refreshed = store.refreshToken(exchanged.refresh, client.client_id);
+    assert.equal(refreshed.error, undefined);
+    assert.equal(store.validateToken(refreshed.access), true);
   });
 
   it("limit overflow surfaces as 429 temporarily_unavailable", async (t) => {
