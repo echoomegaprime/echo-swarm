@@ -1,0 +1,14 @@
+[Unit]
+Description=Echo Swarm production E2E re-certification (certifies; binds only on PRODUCTION_READY)
+Documentation=file:///home/forge/stage/maximalist-recert/recert_weekly.sh
+After=network-online.target echo-swarm.service echo-fusion-worker-v05.service echo-certforge.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=forge
+WorkingDirectory=/home/forge/stage/maximalist-recert
+Environment=RECERT_WINDOW_HOURS=48
+ExecStart=/bin/bash /home/forge/stage/maximalist-recert/recert_weekly.sh
+TimeoutStartSec=3h
+Nice=5

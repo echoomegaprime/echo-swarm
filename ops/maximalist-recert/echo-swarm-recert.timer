@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check; re-certify the Echo Swarm within 48 h of its 7-day certificate expiry
+
+[Timer]
+OnCalendar=*-*-* 20:10:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+Unit=echo-swarm-recert.service
+
+[Install]
+WantedBy=timers.target
