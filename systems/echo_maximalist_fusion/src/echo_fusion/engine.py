@@ -102,12 +102,24 @@ class FusionEngine:
         base.cost_usd = cost
         if r.get("error"):
             base.error = r["error"]
+            state.call_ledger.append({"seat_id": base.seat_id, "finish_reason": r.get("finish_reason"),
+                                      "output_tokens_observed": r.get("output_tokens_observed"),
+                                      "error": base.error})
             nf = fails + 1
             self._breaker[provider] = (nf, time.time() if nf >= _CIRCUIT_TRIP else tripped_at)
             log.warning("seat %s error=%s (breaker=%d)", base.seat_id, base.error, nf)
             return base
         self._breaker[provider] = (0, 0.0)          # success closes the breaker
         base.raw_output = r.get("text", "")
+        base.finish_reason = r.get("finish_reason")
+        tokens = r.get("output_tokens_observed")
+        base.output_tokens_observed = tokens if isinstance(tokens, int) else None
+        # Providers use either spelling; both mean the response may be incomplete.
+        if base.finish_reason in {"length", "max_tokens"}:
+            state.truncation_detected = True
+        state.call_ledger.append({"seat_id": base.seat_id, "finish_reason": base.finish_reason,
+                                  "output_tokens_observed": base.output_tokens_observed,
+                                  "error": None})
         base.findings = self.extractor.extract(base.raw_output, seat)
         return base
 
@@ -324,10 +336,20 @@ class FusionEngine:
             return await self._call(state, {**member, "id": "trinity:" + member["name"],
                                             "subproblem": "trinity"}, p)
         parts = await asyncio.gather(*(one(m) for m in self.trinity))
+        # Persist each pass, including dropped/truncated views, so an observer can
+        # distinguish a three-seat consensus from a silently reduced one.
+        state.fusion_views_by_pass.append({
+            "pass": state.fusion_pass,
+            "views": [{"seat_id": part.seat_id,
+                       "kept": not part.error and part.finish_reason not in {"length", "max_tokens"},
+                       "reason": part.error or part.finish_reason or "complete"}
+                      for part in parts],
+        })
         integrator = self.trinity[0]
         fuse_p = (f"OBJECTIVE:\n{state.objective}\nTRINITY ANALYSES:\n"
                   + "\n---\n".join(f"{m['name']}: {r.raw_output[:1200]}"
-                                   for m, r in zip(self.trinity, parts))
+                                   for m, r in zip(self.trinity, parts)
+                                   if not r.error and r.finish_reason not in {"length", "max_tokens"})
                   + f"\nDISSENT:\n{dissent_txt}\n"
                   'Return ONLY JSON: {"answer":"...","confidence":0.0,"supported":[],'
                   '"weak":[],"unresolved":[]}. Do not turn vote count into truth; '
@@ -485,13 +507,15 @@ class FusionEngine:
         # abstain on: sub-threshold consensus, an open contradiction, OR an empty answer
         # (mid-fusion budget exhaustion must never ship "" at inherited high confidence).
         empty = not cand.answer.strip()
-        if empty or cand.confidence < self.convergence or state.dissent:
+        if empty or cand.confidence < self.convergence or state.dissent or state.truncation_detected:
             cand.abstained = True
             cand.confidence = min(cand.confidence, self.convergence - 0.01)
             if empty:
                 cand.answer = "[abstained: insufficient basis for a unified answer]"
             cand.unresolved = list({*cand.unresolved, *[d.claim for d in state.dissent],
-                                    *[g[0].claim for g, sc in ranked[:5] if sc < 0.55]})
+                                    *[g[0].claim for g, sc in ranked[:5] if sc < 0.55],
+                                    *(["one or more model calls reached its output cap"]
+                                      if state.truncation_detected else [])})
 
         result = self._finalize(state, cand, ranked)
         state.touch(RunPhase.FINALIZED)
@@ -513,6 +537,9 @@ class FusionEngine:
             memory_reads=state.memory_reads,
             provenance={"profile": "MAXIMALIST_RECONSTRUCTED", "historical_parity": False,
                         "convergence": self.convergence, "budget_spent": state.budget.calls_spent,
+                        "truncation_detected": state.truncation_detected,
+                        "calls": state.call_ledger,
+                        "views_by_pass": state.fusion_views_by_pass,
                         "escalated": any(int(s.get("tier", 1)) >= 2
                                          and s["id"] in state.completed_seat_ids
                                          for s in (state.assignments or [])),
