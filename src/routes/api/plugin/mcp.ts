@@ -17,6 +17,7 @@ import {
 } from "@/lib/certificate/mcp.server";
 import { editionCredentialSummary } from "@/lib/swarm/plugin-input";
 import { publicOriginForRequest } from "@/lib/swarm/public-origin";
+import { listUiResources, readUiResource, withCouncilView } from "@/lib/swarm/mcp-ui";
 
 const tools = [
   {
@@ -123,6 +124,8 @@ const tools = [
   ...MAXIMALIST_MCP_TOOLS,
 ];
 
+const listedTools = withCouncilView(tools);
+
 function unauthorized(auth: { status: number; error: string }, id: unknown) {
   return Response.json(
     {
@@ -154,7 +157,7 @@ export const Route = createFileRoute("/api/plugin/mcp")({
             transport: "streamable-http",
             agent: auth.agent,
             ...editionCredentialSummary(),
-            tools,
+            tools: listedTools,
           },
           { headers: cors },
         );
@@ -196,7 +199,7 @@ export const Route = createFileRoute("/api/plugin/mcp")({
               id,
               result: {
                 protocolVersion: "2025-03-26",
-                capabilities: { tools: {} },
+                capabilities: { tools: {}, resources: {} },
                 serverInfo: { name: "echo-swarm", version: "1.4.0" },
                 instructions:
                   "Interactive multi-LLM council, recovered sovereign Echo Swarm Brain, asynchronous MAXIMALIST_RECONSTRUCTED Fusion Worker, and signed release certificates. Call swarm_convene for collaboration; swarm_brain_* for recovered Trinity and hybrid routes; swarm_maximalist_* for deep fused output; or swarm_certificate_* for exact-release signature state and downloadable certificate artifacts.",
@@ -206,7 +209,32 @@ export const Route = createFileRoute("/api/plugin/mcp")({
           );
         }
         if (method === "tools/list" || method === "tools/listChanged") {
-          return Response.json({ jsonrpc: "2.0", id, result: { tools } }, { headers: cors });
+          return Response.json(
+            { jsonrpc: "2.0", id, result: { tools: listedTools } },
+            { headers: cors },
+          );
+        }
+        if (method === "resources/list") {
+          return Response.json(
+            { jsonrpc: "2.0", id, result: { resources: listUiResources() } },
+            { headers: cors },
+          );
+        }
+        if (method === "resources/templates/list") {
+          return Response.json(
+            { jsonrpc: "2.0", id, result: { resourceTemplates: [] } },
+            { headers: cors },
+          );
+        }
+        if (method === "resources/read") {
+          const resource = readUiResource(params.uri);
+          if (!resource) {
+            return Response.json(
+              { jsonrpc: "2.0", id, error: { code: -32002, message: "Resource not found" } },
+              { headers: cors },
+            );
+          }
+          return Response.json({ jsonrpc: "2.0", id, result: resource }, { headers: cors });
         }
         if (method === "ping") {
           return Response.json({ jsonrpc: "2.0", id, result: {} }, { headers: cors });
