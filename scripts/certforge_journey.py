@@ -17,13 +17,13 @@ import sys
 from typing import NoReturn
 
 
-EXPECTED_PORTABLE_CORE_VERSION = "0.5.3"
+EXPECTED_PORTABLE_CORE_VERSION = "0.6.0.dev1"
 EXPECTED_PORTABLE_CORE_SOURCE_REVISION = (
-    "de84ad35d6cc9a9140c6c0448ad1ba700c0a2b4f"
+    "ceb5ec947b7a9c903a23bf79f0535304067232a6"
 )
 EXPECTED_PORTABLE_CORE_WHEEL = (
     "systems/maximalist_reconstructed_core/vendor/"
-    "maximalist_reconstructed-0.5.3-py3-none-any.whl"
+    "maximalist_reconstructed-0.6.0.dev1-py3-none-any.whl"
 )
 
 
