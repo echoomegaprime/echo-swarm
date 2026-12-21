@@ -11,7 +11,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CORE_WHEEL = (REPO_ROOT / "systems" / "maximalist_reconstructed_core" / "vendor"
-              / "maximalist_reconstructed-0.5.3-py3-none-any.whl")
+              / "maximalist_reconstructed-0.6.0.dev1-py3-none-any.whl")
 sys.path.insert(0, str(CORE_WHEEL))
 sys.path.insert(0, str(REPO_ROOT / "systems" / "echo_maximalist_fusion" / "src"))
 
@@ -134,7 +134,7 @@ def test_adapter_routes_the_exact_lane_and_reports_usage(tmp_path: Path) -> None
 
 def test_adapter_failures_raise_provider_errors(tmp_path: Path) -> None:
     roster = fleet_lanes.FleetRoster.load(_roster(tmp_path))
-    with pytest.raises(ProviderError, match="429"):
+    with pytest.raises(ProviderError, match="fleet lane request failed"):
         asyncio.run(fleet_lanes.FleetGateAdapter(roster, gate=_FakeGate({"ok": False, "error": "HTTP 429"}))
                     .complete(_request(roster.lanes[0]["ref"])))
     with pytest.raises(ProviderError, match="no text"):

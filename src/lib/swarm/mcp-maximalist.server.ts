@@ -22,10 +22,10 @@ const MAX_CALLS = 120;
 const MAX_COST_USD = 5;
 const MAX_WALL_SECONDS = 4_800;
 const REQUIRED_WORKER_SERVICE = "echo-fusion-worker";
-const REQUIRED_WORKER_VERSION = "0.2.5";
+const REQUIRED_WORKER_VERSION = "0.3.0";
 const REQUIRED_CORE_PROFILE = "MAXIMALIST_RECONSTRUCTED";
-const REQUIRED_CORE_VERSION = "0.5.3";
-const REQUIRED_CORE_SHA = "de84ad35d6cc9a9140c6c0448ad1ba700c0a2b4f";
+const REQUIRED_CORE_VERSION = "0.6.0.dev1";
+const REQUIRED_CORE_SHA = "ceb5ec947b7a9c903a23bf79f0535304067232a6";
 const REQUIRED_ROUTING_POLICIES = new Set([
   "full_40",
   "adaptive",
@@ -85,6 +85,12 @@ const commonOutputSchema = {
     explicit_fallback_configured: { type: "boolean" },
     claim_topology: { type: "boolean" },
     coverage_telemetry: { type: "boolean" },
+    execution_receipts: { type: "boolean" },
+    guild_count: { type: "integer" },
+    model_jobs_configured: { type: "integer" },
+    ratings_persistence: { type: "boolean" },
+    buildoff_enabled: { type: "boolean" },
+    worker_state_namespace: { type: "string" },
     seats_fingerprint: { type: "string" },
     result: { type: "object" },
     error: { type: "string" },
@@ -133,7 +139,7 @@ export const MAXIMALIST_MCP_TOOLS = [
           additionalProperties: false,
           properties: {
             max_calls: { type: "integer", minimum: 1, maximum: MAX_CALLS },
-            max_cost_usd: { type: "number", exclusiveMinimum: 0, maximum: MAX_COST_USD },
+            max_cost_usd: { type: "number", minimum: 0, maximum: MAX_COST_USD },
             max_wall_s: { type: "number", exclusiveMinimum: 0, maximum: MAX_WALL_SECONDS },
           },
         },
@@ -203,10 +209,11 @@ function workerBase(): string {
   if (!loopback.has(url.hostname) || (url.protocol !== "http:" && url.protocol !== "https:")) {
     throw new SafeMaximalistError("Maximalist Fusion worker must remain on a loopback origin.");
   }
-  url.username = "";
-  url.password = "";
-  url.search = "";
-  url.hash = "";
+  if (url.username || url.password || url.search || url.hash || !["", "/"].includes(url.pathname)) {
+    throw new SafeMaximalistError(
+      "Maximalist Fusion worker origin must not contain credentials, path, query, or fragment.",
+    );
+  }
   return url.toString().replace(/\/+$/u, "");
 }
 
@@ -278,6 +285,13 @@ function assertCoreIdentity(body: JsonRecord, options: { requireLive?: boolean }
     typeof body.explicit_fallback_configured !== "boolean" ||
     body.claim_topology !== true ||
     body.coverage_telemetry !== true ||
+    body.execution_receipts !== true ||
+    body.guild_count !== 7 ||
+    body.model_jobs_configured !== 40 ||
+    body.ratings_persistence !== true ||
+    body.buildoff_enabled !== true ||
+    body.worker_state_namespace !== "v06" ||
+    body.idempotency_persistent !== true ||
     body.capability_profile !== REQUIRED_CAPABILITY_PROFILE ||
     body.credential_values_exposed !== false ||
     REQUIRED_CAPABILITY_IDS.some((id) => !selectedCapabilities.has(id))
@@ -358,6 +372,105 @@ function assertResultIdentity(body: JsonRecord): void {
       "Maximalist Fusion result provenance does not match the certified reconstructed core.",
     );
   }
+  const contributions = seatContributions.map((item) => asRecord(item).seat_id);
+  if (
+    contributions.length !== selectedSeatIds.length ||
+    new Set(contributions).size !== contributions.length ||
+    selectedSeatIds.some((id) => !contributions.includes(id))
+  ) {
+    throw new SafeMaximalistError(
+      "Maximalist Fusion contribution records do not match the selected seats.",
+    );
+  }
+  assertExecutionReceipts(result, selectedSeatIds);
+}
+
+function assertExecutionReceipts(result: JsonRecord, selected: string[]): void {
+  const stats = asRecord(result.execution_stats);
+  const counters = [
+    "configured_primary_seats",
+    "selected_primary_seats",
+    "successful_primary_seats",
+    "provider_attempts",
+    "completed_calls",
+    "verified_live_calls",
+    "offline_test_calls",
+    "unknown_identity_calls",
+    "unique_verified_live_models",
+    "unique_verified_live_backends",
+  ];
+  const invalid = () =>
+    new SafeMaximalistError("Maximalist Fusion execution counts do not match their receipts.");
+  if (
+    counters.some(
+      (key) =>
+        typeof stats[key] !== "number" ||
+        !Number.isInteger(stats[key]) ||
+        (stats[key] as number) < 0,
+    )
+  )
+    throw invalid();
+  const receipts = Array.isArray(stats.receipts) ? stats.receipts : null;
+  if (
+    !receipts ||
+    receipts.length !== stats.completed_calls ||
+    (stats.completed_calls as number) > (stats.provider_attempts as number) ||
+    (stats.provider_attempts as number) > MAX_CALLS ||
+    stats.configured_primary_seats !== 40 ||
+    stats.selected_primary_seats !== selected.length ||
+    stats.configuration_is_not_execution !== true ||
+    stats.provider_reported_identity_does_not_prove_weight_independence !== true
+  )
+    throw invalid();
+  const seen = new Set<string>(),
+    primary = new Set<string>(),
+    models = new Set<string>(),
+    backends = new Set<string>();
+  let live = 0,
+    offline = 0;
+  for (const raw of receipts) {
+    const r = asRecord(raw);
+    if (
+      ["call_id", "seat_id", "phase"].some((key) => typeof r[key] !== "string" || !r[key]) ||
+      seen.has(r.call_id as string) ||
+      !["live", "offline_test", "unknown"].includes(String(r.runtime_kind)) ||
+      typeof r.evidence_verified !== "boolean"
+    )
+      throw invalid();
+    seen.add(r.call_id as string);
+    if (r.phase === "independent" && selected.includes(r.seat_id as string))
+      primary.add(r.seat_id as string);
+    if (r.evidence_verified) {
+      if (
+        r.runtime_kind !== "live" ||
+        ["served_model", "backend_id"].some((key) => typeof r[key] !== "string" || !r[key])
+      )
+        throw invalid();
+      live += 1;
+      models.add(r.served_model as string);
+      backends.add(r.backend_id as string);
+    } else if (r.runtime_kind === "offline_test") offline += 1;
+  }
+  const same = (value: unknown, expected: string[]) =>
+    Array.isArray(value) && JSON.stringify(value) === JSON.stringify(expected);
+  if (
+    stats.successful_primary_seats !== primary.size ||
+    !same(
+      stats.failed_or_skipped_primary_seats,
+      selected.filter((id) => !primary.has(id)).sort(),
+    ) ||
+    typeof stats.primary_completion_fraction !== "number" ||
+    !Number.isFinite(stats.primary_completion_fraction) ||
+    Math.abs(stats.primary_completion_fraction - primary.size / selected.length) > 1e-9 ||
+    stats.verified_live_calls !== live ||
+    stats.offline_test_calls !== offline ||
+    stats.unknown_identity_calls !== receipts.length - live - offline ||
+    stats.unique_verified_live_models !== models.size ||
+    stats.unique_verified_live_backends !== backends.size ||
+    !same(stats.verified_live_served_models, [...models].sort()) ||
+    !same(result.models_used, [...models].sort())
+  )
+    throw invalid();
 }
 
 function boundedPositive(value: unknown, fallback: number, maximum: number, label: string): number {
@@ -379,15 +492,24 @@ function startPayload(args: JsonRecord): JsonRecord {
     );
   }
   const budget = asRecord(args.budget);
+  if (budget.max_calls !== undefined && !Number.isInteger(budget.max_calls)) {
+    throw new SafeMaximalistError("max_calls must be an integer.");
+  }
+  if (
+    budget.max_cost_usd !== undefined &&
+    (typeof budget.max_cost_usd !== "number" ||
+      !Number.isFinite(budget.max_cost_usd) ||
+      budget.max_cost_usd < 0)
+  ) {
+    throw new SafeMaximalistError("max_cost_usd must be a finite nonnegative number.");
+  }
   const payload: JsonRecord = {
     objective,
     budget: {
       max_calls: Math.floor(boundedPositive(budget.max_calls, MAX_CALLS, MAX_CALLS, "max_calls")),
-      max_cost_usd: boundedPositive(
-        budget.max_cost_usd,
+      max_cost_usd: Math.min(
+        (budget.max_cost_usd as number | undefined) ?? MAX_COST_USD,
         MAX_COST_USD,
-        MAX_COST_USD,
-        "max_cost_usd",
       ),
       max_wall_s: boundedPositive(
         budget.max_wall_s,
@@ -442,16 +564,19 @@ function redact(text: string): string {
     );
 }
 
-function safeJson(value: unknown, depth = 0): unknown {
+function safeJson(value: unknown, depth = 0, path = ""): unknown {
   if (depth > 8) return "[depth limited]";
   if (typeof value === "string") return redact(value).slice(0, MAX_ANSWER_CHARS);
   if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
-  if (Array.isArray(value)) return value.slice(0, 50).map((entry) => safeJson(entry, depth + 1));
+  if (Array.isArray(value)) {
+    const limit = path.endsWith(".execution_stats.receipts") ? MAX_CALLS : 50;
+    return value.slice(0, limit).map((entry) => safeJson(entry, depth + 1, `${path}[]`));
+  }
   if (value && typeof value === "object") {
     return Object.fromEntries(
       Object.entries(value as JsonRecord)
         .slice(0, 100)
-        .map(([key, entry]) => [key, safeJson(entry, depth + 1)]),
+        .map(([key, entry]) => [key, safeJson(entry, depth + 1, `${path}.${key}`)]),
     );
   }
   return undefined;
@@ -503,6 +628,17 @@ function resultText(body: JsonRecord): string {
     "",
     answer,
   ];
+  const execution = asRecord(result.execution_stats);
+  lines.push(
+    "",
+    "## Execution evidence",
+    "",
+    `- Primary seats completed: ${String(execution.successful_primary_seats)}/${String(execution.selected_primary_seats)} selected (${String(execution.configured_primary_seats)} configured)`,
+    `- Transport-verified live calls: ${String(execution.verified_live_calls)}`,
+    `- Verified served models: ${String(execution.unique_verified_live_models)}; verified backend identities: ${String(execution.unique_verified_live_backends)}`,
+    `- Offline test calls: ${String(execution.offline_test_calls)}; calls with unknown identity: ${String(execution.unknown_identity_calls)}`,
+    "Configured seats and provider-reported identities do not establish independent model weights.",
+  );
   const dissent = Array.isArray(result.dissent) ? result.dissent.slice(0, 10) : [];
   if (dissent.length) {
     lines.push("", "## Preserved dissent", "");

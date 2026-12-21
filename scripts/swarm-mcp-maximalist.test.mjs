@@ -20,12 +20,43 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
   const workerCalls = [];
   const fakeBearer = ["Bearer", "maximalist-integration-token"].join(" ");
   const fakeApiKey = ["API_KEY", "maximalist-integration-key"].join("=");
+  let receiptCount = 2;
+  let liveCountSkew = 0;
+  let executionReady = true;
+  function executionFixture() {
+    return {
+      configured_primary_seats: 40,
+      selected_primary_seats: 2,
+      successful_primary_seats: 2,
+      failed_or_skipped_primary_seats: [],
+      primary_completion_fraction: 1,
+      provider_attempts: receiptCount,
+      completed_calls: receiptCount,
+      verified_live_calls: liveCountSkew,
+      offline_test_calls: 0,
+      unknown_identity_calls: receiptCount,
+      verified_live_served_models: [],
+      unique_verified_live_models: 0,
+      unique_verified_live_backends: 0,
+      configuration_is_not_execution: true,
+      provider_reported_identity_does_not_prove_weight_independence: true,
+      receipts: Array.from({ length: receiptCount }, (_, index) => ({
+        call_id: `call_${index}`,
+        seat_id: index === 1 ? "seat_10" : "seat_01",
+        phase: index < 2 ? "independent" : "retask",
+        runtime_kind: "unknown",
+        evidence_verified: false,
+        served_model: null,
+        backend_id: null,
+      })),
+    };
+  }
   let historicalParity = false;
-  let workerVersion = "0.2.5";
+  let workerVersion = "0.3.0";
   let providerMode = "live";
   let capabilityMode = "live";
   let capabilityReady = true;
-  let resultCoreSha = "de84ad35d6cc9a9140c6c0448ad1ba700c0a2b4f";
+  let resultCoreSha = "ceb5ec947b7a9c903a23bf79f0535304067232a6";
   const worker = createHttpServer(async (request, response) => {
     const body = await jsonBody(request);
     workerCalls.push({ method: request.method, url: request.url, body });
@@ -39,8 +70,8 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
           version: workerVersion,
           profile: "MAXIMALIST_RECONSTRUCTED",
           historical_parity: historicalParity,
-          core_version: "0.5.3",
-          core_sha: "de84ad35d6cc9a9140c6c0448ad1ba700c0a2b4f",
+          core_version: "0.6.0.dev1",
+          core_sha: "ceb5ec947b7a9c903a23bf79f0535304067232a6",
           provider_mode: providerMode,
           capability_profile: "echo_full_read",
           capability_mode: capabilityMode,
@@ -78,6 +109,13 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
           explicit_fallback_configured: false,
           claim_topology: true,
           coverage_telemetry: true,
+          execution_receipts: executionReady,
+          guild_count: 7,
+          model_jobs_configured: 40,
+          ratings_persistence: true,
+          buildoff_enabled: true,
+          worker_state_namespace: "v06",
+          idempotency_persistent: true,
           ready: true,
           planner_ready: true,
           ready_swarm_seats: 40,
@@ -106,13 +144,15 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
             answer: `Verified fused answer. ${fakeBearer} ${fakeApiKey}`,
             confidence: 0.91,
             abstained: false,
+            models_used: [],
+            execution_stats: executionFixture(),
             major_findings: [{ claim: "Evidence-backed finding", confidence: 0.93 }],
             dissent: [{ claim: "Preserved minority position", confidence: 0.62 }],
             unresolved: ["One bounded uncertainty"],
             provenance: {
               profile: "MAXIMALIST_RECONSTRUCTED",
               historical_parity: false,
-              core_version: "0.5.3",
+              core_version: "0.6.0.dev1",
               core_sha: resultCoreSha,
               provider_mode: "live",
               capability_profile: "echo_full_read",
@@ -133,7 +173,10 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
               selection_ratio: 0.05,
             },
             claim_clusters: [{ cluster_id: "claim_cluster_1", support_count: 39 }],
-            seat_contributions: [{ seat_id: "seat-01", claim_ids: ["claim_cluster_1"] }],
+            seat_contributions: [
+              { seat_id: "seat_01", claim_ids: ["claim_cluster_1"] },
+              { seat_id: "seat_10", claim_ids: [] },
+            ],
             performance_writes: [
               "performance:run_acceptance:seat_01:independent:1",
               "performance:run_acceptance:seat_10:independent:1",
@@ -235,13 +278,13 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
   const health = await rpc(2, "swarm_maximalist_health");
   assert.equal(health.result.structuredContent.ok, true);
   assert.equal(health.result.structuredContent.service, "echo-fusion-worker");
-  assert.equal(health.result.structuredContent.version, "0.2.5");
+  assert.equal(health.result.structuredContent.version, "0.3.0");
   assert.equal(health.result.structuredContent.profile, "MAXIMALIST_RECONSTRUCTED");
   assert.equal(health.result.structuredContent.historical_parity, false);
-  assert.equal(health.result.structuredContent.core_version, "0.5.3");
+  assert.equal(health.result.structuredContent.core_version, "0.6.0.dev1");
   assert.equal(
     health.result.structuredContent.core_sha,
-    "de84ad35d6cc9a9140c6c0448ad1ba700c0a2b4f",
+    "ceb5ec947b7a9c903a23bf79f0535304067232a6",
   );
   assert.equal(health.result.structuredContent.capability_profile, "echo_full_read");
   assert.equal(health.result.structuredContent.capability_mode, "live");
@@ -287,7 +330,7 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
   assert.match(completed.result.content[0].text, /Fusion coverage/i);
   assert.equal(completed.result.structuredContent.result.coverage.selected_seats, 2);
   assert.equal(completed.result.structuredContent.result.claim_clusters.length, 1);
-  assert.equal(completed.result.structuredContent.result.seat_contributions.length, 1);
+  assert.equal(completed.result.structuredContent.result.seat_contributions.length, 2);
   assert.equal(completed.result.structuredContent.result.performance_writes.length, 2);
   assert.doesNotMatch(completed.result.content[0].text, /maximalist-integration-token/);
   assert.doesNotMatch(completed.result.content[0].text, /maximalist-integration-key/);
@@ -295,6 +338,36 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
     JSON.stringify(completed.result.structuredContent),
     /maximalist-integration-token|maximalist-integration-key/,
   );
+
+  assert.match(completed.result.content[0].text, /Transport-verified live calls: 0/);
+  receiptCount = 60;
+  const manyReceipts = await rpc(40, "swarm_maximalist_result", { run_id: "run_acceptance" });
+  assert.equal(manyReceipts.result.structuredContent.result.execution_stats.receipts.length, 60);
+  liveCountSkew = 1;
+  const inflated = await rpc(41, "swarm_maximalist_result", { run_id: "run_acceptance" });
+  assert.equal(inflated.result.isError, true);
+  assert.match(inflated.result.content[0].text, /execution counts/i);
+  liveCountSkew = 0;
+  receiptCount = 2;
+  executionReady = false;
+  const missingExecution = await rpc(42, "swarm_maximalist_health");
+  assert.equal(missingExecution.result.isError, true);
+  executionReady = true;
+  const localBudget = await rpc(43, "swarm_maximalist_start", {
+    objective: "Bound a local-only host-configured request",
+    budget: { max_cost_usd: 0, max_calls: 1 },
+  });
+  assert.equal(localBudget.result.structuredContent.ok, true);
+  assert.equal(
+    workerCalls.filter((call) => call.method === "POST" && call.url === "/run").at(-1).body.budget
+      .max_cost_usd,
+    0,
+  );
+  const fractionalCalls = await rpc(44, "swarm_maximalist_start", {
+    objective: "reject",
+    budget: { max_calls: 1.5 },
+  });
+  assert.equal(fractionalCalls.result.isError, true);
 
   const resumed = await rpc(5, "swarm_maximalist_resume", { run_id: "run_acceptance" });
   assert.equal(resumed.result.structuredContent.phase, "resuming");
@@ -357,7 +430,7 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
   });
   assert.equal(rejectedCompletedProvenance.result.isError, true);
   assert.match(rejectedCompletedProvenance.result.content[0].text, /provenance/i);
-  resultCoreSha = "de84ad35d6cc9a9140c6c0448ad1ba700c0a2b4f";
+  resultCoreSha = "ceb5ec947b7a9c903a23bf79f0535304067232a6";
 
   historicalParity = true;
   const rejectedIdentity = await rpc(13, "swarm_maximalist_health");
@@ -369,7 +442,7 @@ test("Echo Swarm exposes the live Maximalist Fusion worker as an async MCP workf
   const rejectedWorkerVersion = await rpc(14, "swarm_maximalist_health");
   assert.equal(rejectedWorkerVersion.result.isError, true);
   assert.match(rejectedWorkerVersion.result.content[0].text, /identity/i);
-  workerVersion = "0.2.5";
+  workerVersion = "0.3.0";
 
   const callsBeforeInvalid = workerCalls.length;
   const invalid = await rpc(15, "swarm_maximalist_result", { run_id: "../../etc/passwd" });

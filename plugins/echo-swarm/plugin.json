@@ -1,0 +1,33 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "echo-swarm",
+  "version": "1.5.0",
+  "description": "Echo Swarm for GPT: convene the live multi-LLM council, run Maximalist Fusion (40 seats + a top-3 Trinity of Opus 5.5, GPT-6 Astra and Grok 4.6), query the recovered Swarm Brain, and verify the signed release certificate.",
+  "author": {
+    "name": "ECHO OMEGA PRIME",
+    "url": "https://github.com/echoomegaprime"
+  },
+  "homepage": "https://swarm-app.echo-op.com",
+  "repository": "https://github.com/echoomegaprime/echo-swarm",
+  "license": "Proprietary",
+  "keywords": ["echo", "swarm", "fusion", "multi-llm", "trinity", "mcp", "certificate"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Echo Swarm",
+        "shortDescription": "Convene and fuse GPT, Claude, Gemini, Grok and local models.",
+        "longDescription": "Private OAuth multi-LLM council with visible collaboration, the recovered Echo Swarm Brain, Maximalist Fusion output from 40 seats and a top-3 Trinity, and a release certificate signed by the AI Builder, ECHO Certification Forge and the Commander.",
+        "developerName": "ECHO OMEGA PRIME",
+        "category": "Developer Tools",
+        "capabilities": ["Interactive", "Multi-LLM", "MCP", "Digital Certificates"],
+        "websiteURL": "https://swarm-app.echo-op.com",
+        "defaultPrompt": [
+          "Brainstorm this with my live model council.",
+          "Run Maximalist Fusion on this and return the fused result.",
+          "Show and verify the signed swarm release certificate."
+        ],
+        "brandColor": "#8B5CF6"
+      }
+    }
+  }
+}

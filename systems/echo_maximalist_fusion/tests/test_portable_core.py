@@ -16,7 +16,7 @@ CORE_WHEEL = (
     / "systems"
     / "maximalist_reconstructed_core"
     / "vendor"
-    / "maximalist_reconstructed-0.5.3-py3-none-any.whl"
+    / "maximalist_reconstructed-0.6.0.dev1-py3-none-any.whl"
 )
 WORKER_SRC = REPO_ROOT / "systems" / "echo_maximalist_fusion" / "src"
 sys.path.insert(0, str(CORE_WHEEL))
@@ -56,7 +56,7 @@ def test_vendored_wheel_is_present_and_sha_bound() -> None:
 
     assert CORE_WHEEL.is_file()
     assert hashlib.sha256(CORE_WHEEL.read_bytes()).hexdigest() == (
-        "defee35cc2a32a6f0ac3ae06492add1196ee6f56bccddd73dd1c40ee9f1b20a5"
+        "15b1ef42fbea2e930017790c58f7ba99aa2a6b47b06324959521e874743a51ca"
     )
 
 
@@ -82,6 +82,12 @@ def test_anvil_runtime_has_40_seats_and_separate_trinity(tmp_path: Path) -> None
         "explicit_fallback_configured": False,
         "claim_topology": True,
         "coverage_telemetry": True,
+        "execution_receipts": True,
+        "guild_count": 7,
+        "model_jobs_configured": 40,
+        "ratings_persistence": True,
+        "buildoff_enabled": True,
+        "worker_state_namespace": "v06",
         "capability_profile": "echo_full_read",
         "capability_mode": "live",
         "selected_capability_ids": EXPECTED_CAPABILITY_IDS,

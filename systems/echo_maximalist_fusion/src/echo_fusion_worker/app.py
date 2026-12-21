@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
+import math
 import os
 import sys
 from typing import Any
@@ -33,7 +35,7 @@ from .idempotency import (
     request_sha256,
 )
 
-WORKER_VERSION = "0.2.5"
+WORKER_VERSION = "0.3.0"
 WAIT_CAP_SECONDS = 30.0
 
 logging.basicConfig(
@@ -45,15 +47,15 @@ log = logging.getLogger("echo_fusion_worker.app")
 
 
 class RunRequest(BaseModel):
-    objective: str = Field(min_length=1)
+    objective: str = Field(min_length=1, max_length=12_000)
     context: dict[str, Any] | None = None
     budget: dict[str, Any] | None = None
     wait: bool = False
-    idempotency_key: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
 class ResumeRequest(BaseModel):
-    run_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1, max_length=96)
 
 
 class SessionCompleteRequest(BaseModel):
@@ -100,9 +102,9 @@ def create_app(
                 result.abstained,
             )
         except Exception as exc:
-            rec["error"] = repr(exc)
+            rec["error"] = "worker_execution_failed"
             rec["phase"] = "error"
-            log.exception("run.error run_id=%s", run_id)
+            log.error("run.error run_id=%s error_code=worker_execution_failed", run_id)
         finally:
             rec["done"] = True
 
@@ -123,9 +125,8 @@ def create_app(
             "error": None,
         }
         log.info(
-            "run.start run_id=%s objective=%.80s max_calls=%d",
+            "run.start run_id=%s max_calls=%d",
             run_id,
-            objective.replace("\n", " "),
             budget.max_calls,
         )
         asyncio.create_task(_drive(run_id, state))
@@ -156,10 +157,29 @@ def create_app(
 
     @app.post("/run")
     async def run(req: RunRequest) -> JSONResponse:
-        budget = clamp_budget(Budget(**req.budget) if req.budget else None)
-        request_digest = request_sha256(
-            objective=req.objective, context=req.context or {}, budget=budget
-        )
+        try:
+            raw_budget = req.budget or {}
+            if set(raw_budget) - {"max_calls", "max_cost_usd", "max_wall_s"}:
+                raise ValueError("unsupported budget field")
+            for key, value in raw_budget.items():
+                if type(value) not in {int, float} or not math.isfinite(value):
+                    raise ValueError("budget must contain finite numbers")
+                if key == "max_calls" and type(value) is not int:
+                    raise ValueError("max_calls must be an integer")
+                if value < 0 or (key != "max_cost_usd" and value == 0):
+                    raise ValueError("budget is outside its permitted range")
+            budget = clamp_budget(Budget(**raw_budget) if raw_budget else None)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail="invalid run budget") from exc
+        try:
+            context_bytes = json.dumps(req.context or {}, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            if len(context_bytes) > 16_384 or len(req.objective.encode("utf-8")) > 12_000:
+                raise ValueError("bounded run input exceeded")
+            request_digest = request_sha256(
+                objective=req.objective, context=req.context or {}, budget=budget
+            )
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail="invalid or oversized run input") from exc
         rid: str | None = None
         rec: dict[str, Any] | None = None
         restored = False
@@ -182,7 +202,10 @@ def create_app(
                 rec = app.state.runs.get(rid)
                 if rec is None:
                     restore = getattr(engine, "get_run", None)
-                    rec = restore(rid) if callable(restore) else None
+                    try:
+                        rec = restore(rid) if callable(restore) else None
+                    except ValueError as exc:
+                        raise HTTPException(status_code=409, detail="run state belongs to a different release") from exc
                     restored = rec is not None
                 if rec is None:
                     raise HTTPException(
@@ -190,7 +213,10 @@ def create_app(
                         detail="idempotency record points to missing durable run state",
                     )
             else:
-                state = _new_state(req.objective, req.context or {}, budget)
+                try:
+                    state = _new_state(req.objective, req.context or {}, budget)
+                except (ValueError, TypeError) as exc:
+                    raise HTTPException(status_code=422, detail="invalid or reserved run context") from exc
                 rid = state.run_id
                 if req.idempotency_key:
                     try:
@@ -263,7 +289,10 @@ def create_app(
         rec = app.state.runs.get(run_id)
         if rec is None:
             restore = getattr(engine, "get_run", None)
-            rec = restore(run_id) if callable(restore) else None
+            try:
+                rec = restore(run_id) if callable(restore) else None
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="run state belongs to a different release") from exc
         if rec is None:
             raise HTTPException(status_code=404, detail=f"unknown run_id {run_id}")
         return {
@@ -299,12 +328,12 @@ def create_app(
                     "error": None,
                 }
             except Exception as exc:
-                log.exception("resume.error run_id=%s", rid)
+                log.error("resume.error run_id=%s error_code=worker_resume_failed", rid)
                 app.state.runs[rid] = {
                     "phase": "error",
                     "done": True,
                     "result": None,
-                    "error": repr(exc),
+                    "error": "worker_resume_failed",
                 }
 
         asyncio.create_task(_do_resume())
@@ -328,11 +357,10 @@ def create_app(
                                     max_output_tokens=req.max_output_tokens,
                                     is_cancelled=http_request.is_disconnected)
         except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)[:300]) from exc
+            raise HTTPException(status_code=404, detail="session route is unavailable") from exc
         except (ValueError, TypeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)[:300]) from exc
-        log.info("session.complete cli=%s model=%s ok=%s latency_ms=%s", req.cli, req.model,
-                 result.get("ok"), result.get("latency_ms"))
+            raise HTTPException(status_code=400, detail="invalid session request") from exc
+        log.info("session.complete ok=%s latency_ms=%s", result.get("ok"), result.get("latency_ms"))
         return result
 
     @app.post("/selftest")
@@ -378,20 +406,22 @@ def _build_from_env() -> FastAPI:
     profile = os.environ.get("FUSION_PROFILE", "stub")
     if profile == "live":
         import echo_fusion_worker.live_adapters
-    elif profile == "reconstructed_v05":
-        import echo_fusion_worker.portable_core  # noqa: F401 — exact 0.5.3 portable core
+    elif profile in {"reconstructed_v05", "reconstructed_v06"}:
+        import echo_fusion_worker.portable_core  # noqa: F401 — exact v0.6 portable core
     cfg = load_seats(seats_path)  # fail-closed: bad/missing config aborts boot
     fingerprint = seats_fingerprint(cfg)
     log.info(
         "boot seats=%s profile=%s fingerprint=%s", seats_path, profile, fingerprint
     )
-    engine = build_engine(cfg, profile=profile)
     idempotency_path = os.environ.get("MAXIMALIST_IDEMPOTENCY_FILE", "").strip()
-    if profile == "reconstructed_v05" and not idempotency_path:
+    if profile in {"reconstructed_v05", "reconstructed_v06"}:
+        from .portable_core import release_state_file
+
         state_dir = os.environ.get(
-            "MAXIMALIST_STATE_DIR", "runtime/maximalist-reconstructed-v05"
+            "MAXIMALIST_STATE_DIR", "runtime/maximalist-reconstructed-v06"
         )
-        idempotency_path = os.path.join(state_dir, "idempotency.v1.json")
+        idempotency_path = str(release_state_file(state_dir, idempotency_path or None, "idempotency.v1.json"))
+    engine = build_engine(cfg, profile=profile)
     idempotency_store = IdempotencyStore(idempotency_path or None)
     return create_app(
         engine=engine,

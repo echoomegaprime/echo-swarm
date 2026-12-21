@@ -15,7 +15,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CORE_WHEEL = (REPO_ROOT / "systems" / "maximalist_reconstructed_core" / "vendor"
-              / "maximalist_reconstructed-0.5.3-py3-none-any.whl")
+              / "maximalist_reconstructed-0.6.0.dev1-py3-none-any.whl")
 sys.path.insert(0, str(CORE_WHEEL))
 sys.path.insert(0, str(REPO_ROOT / "systems" / "echo_maximalist_fusion" / "src"))
 
@@ -151,7 +151,24 @@ def test_council_call_reports_a_cli_failure_as_a_failed_seat(tmp_path: Path) -> 
     plan, providers = _plan(tmp_path, runner)
     result = asyncio.run(plan.council_complete(providers, cli="codex", model="gpt-6.2-sol", system="",
                                                messages=MESSAGES, max_output_tokens=512))
-    assert result["ok"] is False and "usage limit" in result["error"]
+    assert result["ok"] is False and result["error"] == "session_provider_failed"
+    assert result["error_type"] == "ProviderError"
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_council_public_error_never_contains_opaque_provider_text(tmp_path: Path, uncertain: bool) -> None:
+    marker = "synthetic-opaque-provider-private-text"
+    class FailingRunner(FakeRunner):
+        async def run(self, executable, arguments, *, input_text, working_directory):
+            if uncertain:
+                raise TimeoutError(marker)
+            return SessionCommandResult(1, "", marker)
+    plan, providers = _plan(tmp_path, FailingRunner(SessionCommandResult(0, "", "")))
+    result = asyncio.run(plan.council_complete(providers, cli="codex", model="gpt-6.2-sol", system="",
+                                               messages=MESSAGES, max_output_tokens=512))
+    assert result["ok"] is False and marker not in json.dumps(result)
+    assert result["error"] == ("session_completion_uncertain" if uncertain else "session_provider_failed")
+    assert bool(result.get("uncertain")) is uncertain
 
 
 @pytest.mark.parametrize("messages", [

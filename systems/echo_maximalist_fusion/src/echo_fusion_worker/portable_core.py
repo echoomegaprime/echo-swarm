@@ -1,20 +1,21 @@
-"""Adapter from the provenance-locked Fusion Worker HTTP contract to core 0.5.3.
+"""Adapter from the provenance-locked Fusion Worker HTTP contract to core 0.6.0.dev1.
 
 The portable core is additive: the recovered ``echo_fusion`` engine remains
 untouched and available under its existing profiles. Selecting
-``FUSION_PROFILE=reconstructed_v05`` opts into this adapter explicitly.
+``FUSION_PROFILE=reconstructed_v06`` opts into this adapter explicitly.
 """
 from __future__ import annotations
 
 import os
 import uuid
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, replace
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
 from maximalist_reconstructed import (
     ANVIL_OLLAMA_DEFAULT_BASE_URL,
-    AnvilOllamaAdapter,
     BudgetPolicy,
     CapabilityCatalog,
     CostTable,
@@ -32,13 +33,22 @@ from maximalist_reconstructed import (
     default_registry,
 )
 from maximalist_reconstructed.providers import HTTPJSONTransport
+from maximalist_reconstructed.guilds import GuildRegistry
+from maximalist_reconstructed.seat_jobs import SeatJobsRegistry
+from maximalist_reconstructed.ratings import RatingsStore
+from maximalist_reconstructed.buildoff import BuildOffPolicy
+from maximalist_reconstructed.validated_evidence import reject_secret_inputs
+from maximalist_reconstructed.specialization import (
+    ModelJobProfile, SpecialtyRouter, ROLE_DOMAINS, canonical_domain, default_profiles,
+)
 
 from .context_budget import BoundedMemoryAdapter, bound_capability_catalog
 from .factory import register_profile
+from .ollama_compat import BoundedAnvilOllamaAdapter
 
 CORE_PROFILE = "MAXIMALIST_RECONSTRUCTED"
-CORE_VERSION = "0.5.3"
-CORE_SHA = "de84ad35d6cc9a9140c6c0448ad1ba700c0a2b4f"
+CORE_VERSION = "0.6.0.dev1"
+CORE_SHA = "ceb5ec947b7a9c903a23bf79f0535304067232a6"
 HISTORICAL_PARITY = False
 SUPPORTED_RUNTIMES = frozenset({"anvil_live", "fleet_live", "deterministic_test"})
 SUPPORTED_ROUTING_POLICIES = frozenset(
@@ -55,6 +65,15 @@ SUPPORTED_ROUTING_POLICIES = frozenset(
 DEFAULT_ROUTING_POLICY = "full_40"
 DEFAULT_CAPABILITY_PROFILE = "echo_full_read"
 DEFAULT_SDK_BASE_URL = "http://127.0.0.1:8002"
+
+
+def release_state_file(state_dir: str | Path, configured: str | Path | None, default_name: str) -> Path:
+    """Keep every v0.6 persistence file inside its exact release namespace."""
+    directory = Path(state_dir).resolve()
+    target = (Path(configured) if configured else directory / default_name).resolve()
+    if target == directory or not target.is_relative_to(directory):
+        raise ValueError("worker persistence files must remain inside the release state namespace")
+    return target
 
 
 def _runtime_sdk_key() -> str:
@@ -143,12 +162,14 @@ class PortableCoreEngine:
                 f"MAXIMALIST_RUNTIME must be one of {sorted(SUPPORTED_RUNTIMES)}; got {runtime!r}"
             )
         self.runtime = runtime
+        state_dir = Path(state_dir).resolve()
+        memory_path = release_state_file(state_dir, memory_file, "memory.json")
+        performance_path = release_state_file(state_dir, performance_file, "performance.json")
         self.state_store = JsonRunStateStore(state_dir)
+        self._bind_state_release(Path(state_dir))
         # Memories ride on every seat call; the worker bounds how many (context_budget).
-        self.memory = BoundedMemoryAdapter(memory_file or Path(state_dir) / "memory.json")
-        self.performance = JsonFilePerformanceAdapter(
-            performance_file or Path(state_dir) / "performance.json"
-        )
+        self.memory = BoundedMemoryAdapter(memory_path)
+        self.performance = JsonFilePerformanceAdapter(performance_path)
         selected_routing_policy = (
             routing_policy
             or os.environ.get("MAXIMALIST_ROUTING_POLICY", "").strip()
@@ -209,7 +230,7 @@ class PortableCoreEngine:
             self.providers = ProviderRegistry()
             self.providers.register(
                 "anvil_ollama",
-                AnvilOllamaAdapter(
+                BoundedAnvilOllamaAdapter(
                     base_url=(
                         anvil_base_url
                         or os.environ.get("ANVIL_OLLAMA_BASE_URL", "").strip()
@@ -290,6 +311,85 @@ class PortableCoreEngine:
                 self.session_seats.judges = tuple(f"{seat.provider}::{seat.model}" for seat in judges)
         if selected_fallback_config:
             self.providers.load_fallback_config(selected_fallback_config)
+        defaults = files("maximalist_reconstructed").joinpath("defaults")
+        self.guilds = GuildRegistry.from_dict(
+            json.loads(defaults.joinpath("guilds.json").read_text(encoding="utf-8")),
+            seats=self.registry,
+        )
+        templates = SeatJobsRegistry.from_dict(
+            json.loads(defaults.joinpath("seat_jobs.json").read_text(encoding="utf-8"))
+        )
+        by_role = {entry.role: entry for entry in templates.seats}
+        jobs = []
+        for seat in self.registry.enabled_seats:
+            template = by_role.get(seat.role)
+            if template is None:
+                raise ValueError("active seat role has no reviewed job template")
+            jobs.append(replace(
+                template, seat_id=seat.id, provider=seat.provider, model=seat.model,
+                role=seat.role, guild=self.guilds.guild_for_seat(seat.id).id,
+                strong_areas=tuple(dict.fromkeys((*seat.domains, *template.strong_areas))),
+                cost_class=seat.cost_class, speed_class=seat.latency_class,
+                lane_note="Configured role/domain prior; not measured model superiority",
+            ))
+        self.seat_jobs = SeatJobsRegistry(tuple(jobs), dict(templates.buildoff))
+        # The live fleet/session providers are wrapper adapters, absent from the
+        # portable core's default compatibility table. Bind their actual configured
+        # route to declared text/role priors without inventing held-out evidence.
+        profile_map = {(item.provider, item.model): item for item in default_profiles()}
+        role_priors: dict[tuple[str, str], dict[str, float]] = {}
+        for seat in self.registry.enabled_seats:
+            key = (seat.provider, seat.model)
+            priors = role_priors.setdefault(key, {"general": 50.0})
+            for domain in (*seat.domains, ROLE_DOMAINS.get(seat.role, "general")):
+                canonical = canonical_domain(domain)
+                priors[canonical] = max(priors.get(canonical, 0.0), 50.0 if canonical == "general" else 60.0)
+        for (provider, model), priors in role_priors.items():
+            existing = profile_map.get((provider, model))
+            merged = {**(dict(existing.job_priors) if existing else {}), **priors}
+            profile_map[(provider, model)] = ModelJobProfile(
+                provider, model, merged,
+                source_ref="worker role/domain configuration; declared prior, not measured model strength",
+            )
+        self.model_job_profiles = tuple(profile_map.values())
+        self.buildoff_policy = BuildOffPolicy.from_dict(self.seat_jobs.buildoff)
+        self.ratings = RatingsStore(release_state_file(state_dir, None, "ratings.v1.json"))
+
+    @staticmethod
+    def _release_identity() -> dict[str, Any]:
+        return {"schema": 1, "profile": CORE_PROFILE, "core_version": CORE_VERSION,
+                "core_sha": CORE_SHA, "worker_state_namespace": "v06"}
+
+    def _bind_state_release(self, directory: Path) -> None:
+        """Refuse unbound legacy state or a different exact core release."""
+        target = directory / "worker-release.v1.json"
+        expected = self._release_identity()
+        if target.exists():
+            try:
+                found = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError("worker state release marker is unreadable") from exc
+            if found != expected:
+                raise ValueError("worker state belongs to a different core release")
+            return
+        if (any(directory.glob("run_*.json")) or any(directory.glob("idempotency*.json"))
+                or any((directory / name).exists() for name in
+                       ("memory.json", "performance.json", "ratings.v1.json"))):
+            raise ValueError("legacy worker state requires a separate release namespace")
+        try:
+            with target.open("x", encoding="utf-8") as handle:
+                json.dump(expected, handle, sort_keys=True, allow_nan=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except FileExistsError:
+            if json.loads(target.read_text(encoding="utf-8")) != expected:
+                raise ValueError("worker state belongs to a different core release") from None
+
+    def _validate_run_release(self, state: Any) -> None:
+        context = state.context if isinstance(state, PortableRunState) else state.caller_context
+        if context.get("_worker_release") != self._release_identity():
+            raise ValueError("run state is not bound to this exact worker release")
 
     async def session_complete(self, *, cli: str, model: str, system: str, messages: list[dict[str, Any]],
                                max_output_tokens: int, is_cancelled: Any = None) -> dict[str, Any]:
@@ -331,6 +431,12 @@ class PortableCoreEngine:
             "explicit_fallback_configured": self.explicit_fallback_configured,
             "claim_topology": True,
             "coverage_telemetry": True,
+            "execution_receipts": True,
+            "guild_count": len(self.guilds.guilds),
+            "model_jobs_configured": len(self.seat_jobs.seats),
+            "ratings_persistence": True,
+            "buildoff_enabled": self.buildoff_policy is not None,
+            "worker_state_namespace": "v06",
             "capability_profile": self.capabilities.profile,
             "capability_mode": self.capabilities.mode,
             "selected_capability_ids": self.capabilities.selected_ids,
@@ -372,10 +478,13 @@ class PortableCoreEngine:
         context: dict[str, Any],
         budget: Any,
     ) -> PortableRunState:
+        reject_secret_inputs(context)
+        if "_worker_release" in context:
+            raise ValueError("worker release binding is reserved for the host")
         return PortableRunState(
             run_id="run_" + uuid.uuid4().hex,
             objective=objective,
-            context=dict(context),
+            context={**context, "_worker_release": self._release_identity()},
             budget=budget,
         )
 
@@ -444,9 +553,15 @@ class PortableCoreEngine:
             cost_table=self.costs,
             capabilities=self.capabilities,
             performance=self.performance,
+            guilds=self.guilds,
+            seat_jobs=self.seat_jobs,
+            specialty_router=SpecialtyRouter(profiles=self.model_job_profiles),
+            ratings_store=self.ratings,
+            buildoff_policy=self.buildoff_policy,
         )
 
     async def drive_state(self, state: PortableRunState) -> PortableResult:
+        self._validate_run_release(state)
         eligible_seat_ids = None
         if self.provider_mode == "live" and self.routing_policy != "full_40":
             report = await build_preflight_report(
@@ -476,6 +591,7 @@ class PortableCoreEngine:
         return PortableResult(result)
 
     async def resume(self, run_id: str) -> PortableResult:
+        self._validate_run_release(self.state_store.load(run_id))
         default_budget = type(
             "ResumeBudget",
             (),
@@ -488,6 +604,7 @@ class PortableCoreEngine:
         if not self.state_store.exists(run_id):
             return None
         state = self.state_store.load(run_id)
+        self._validate_run_release(state)
         result = PortableResult(state.result).model_dump(mode="json") if state.result else None
         done = result is not None or state.status in {
             "cancelled",
@@ -512,7 +629,7 @@ def _build_portable_engine(cfg: dict[str, Any]) -> PortableCoreEngine:
         raise RuntimeError(
             "MAXIMALIST_RUNTIME is required for reconstructed_v05; choose anvil_live, fleet_live or deterministic_test"
         )
-    state_dir = os.environ.get("MAXIMALIST_STATE_DIR", "runtime/maximalist-reconstructed-v05")
+    state_dir = os.environ.get("MAXIMALIST_STATE_DIR", "runtime/maximalist-reconstructed-v06")
     memory_file = os.environ.get("MAXIMALIST_MEMORY_FILE", "").strip() or None
     performance_file = os.environ.get("MAXIMALIST_PERFORMANCE_FILE", "").strip() or None
     return PortableCoreEngine(
@@ -524,3 +641,4 @@ def _build_portable_engine(cfg: dict[str, Any]) -> PortableCoreEngine:
 
 
 register_profile("reconstructed_v05", _build_portable_engine)
+register_profile("reconstructed_v06", _build_portable_engine)

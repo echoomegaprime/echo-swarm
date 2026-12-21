@@ -33,6 +33,7 @@ from maximalist_reconstructed import CostTable, ProviderRegistry
 from maximalist_reconstructed.config import ROLE_FAMILIES, SeatConfig, SeatRegistry
 from maximalist_reconstructed.control import PricingRate
 from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest, ProviderTarget
+from maximalist_reconstructed.execution import _transport_reply
 
 from .session_seats import (
     SESSION_METERING,
@@ -441,24 +442,40 @@ def lane_pricing(lane: dict[str, Any]) -> tuple[float, float, str]:
     return UNPRICED_INPUT_USD_PER_MILLION, UNPRICED_OUTPUT_USD_PER_MILLION, "unpriced_conservative_estimate"
 
 
+class _GateResponse(dict):
+    """Trusted transport envelope; provider text cannot create this Python type."""
+
+    def __init__(self, body: dict[str, Any], *, runtime_kind: str) -> None:
+        super().__init__(body)
+        self.runtime_kind = runtime_kind
+
+
 class _Gate:
-    def __init__(self, base_url: str | None = None, timeout: float = 120.0) -> None:
+    def __init__(self, base_url: str | None = None, timeout: float = 120.0,
+                 transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.base_url = (base_url or os.environ.get("FLEET_GATE_BASE")
                          or os.environ.get("MAXIMALIST_SDK_BASE_URL") or DEFAULT_GATE_BASE).rstrip("/")
         self.timeout = timeout
+        self.transport = transport
 
     async def invoke(self, capability: str, params: dict[str, Any], *, reason: str,
                      timeout: float | None = None) -> dict[str, Any]:
         body = {"envelope_version": 1, "capability": capability, "params": params,
                 "context": {"bypass_reason": reason}}
         headers = {"X-Echo-API-Key": _sovereign_key(), "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=timeout or self.timeout) as client:
-            response = await client.post(f"{self.base_url}/sdk/invoke", headers=headers, json=body)
+        try:
+            async with httpx.AsyncClient(timeout=timeout or self.timeout, trust_env=False, transport=self.transport) as client:
+                response = await client.post(f"{self.base_url}/sdk/invoke", headers=headers, json=body)
+        except httpx.TimeoutException:
+            raise TimeoutError("fleet transport deadline elapsed; remote completion is uncertain") from None
+        if response.status_code in {408, 504}:
+            raise TimeoutError("fleet gateway deadline elapsed; remote completion is uncertain")
         if response.status_code >= 400:
             raise ProviderError(f"gate HTTP {response.status_code} for {capability}",
                                 retryable=response.status_code in {408, 429, 500, 502, 503, 504},
                                 status_code=response.status_code)
-        return _unwrap(response.json())
+        return _GateResponse(_unwrap(response.json()),
+                             runtime_kind="live" if self.transport is None else "offline_test")
 
 
 @dataclass(slots=True)
@@ -551,8 +568,10 @@ class FleetGateAdapter:
         )
         if not body.get("ok"):
             error = str(body.get("error") or "llm_call_failed")[:200]
-            retryable = any(token in error.lower() for token in ("timeout", "429", "rate", "shed", "503", "502"))
-            raise ProviderError(f"fleet lane {provider}/{model}: {error}", retryable=retryable)
+            if any(token in error.lower() for token in ("timeout", "timed out", "deadline")):
+                raise TimeoutError("fleet provider deadline elapsed; remote completion is uncertain")
+            retryable = any(token in error.lower() for token in ("429", "rate", "shed", "503", "502"))
+            raise ProviderError("fleet lane request failed", retryable=retryable)
         mismatch = served_mismatch(body, provider, model)
         if mismatch:
             raise ProviderError(f"fleet lane {provider}/{model} {mismatch}", retryable=False)
@@ -569,12 +588,25 @@ class FleetGateAdapter:
         def count(*names: str) -> int | None:
             for name in names:
                 value = usage.get(name, body.get(name))
-                if isinstance(value, (int, float)) and value >= 0:
-                    return int(value)
+                if value is not None:
+                    if type(value) is not int or value < 0:
+                        raise ProviderError("fleet lane returned an invalid usage counter", retryable=False)
+                    return value
             return None
 
+        live_transport = type(body) is _GateResponse
+        reported_provider = body.get("provider")
+        reported_model = body.get("model")
+        # A logical SDK provider route is distinct from physical model-weight independence.
+        # Missing metadata never substitutes the requested alias into served evidence.
+        backend = (f"echo-sdk:{provider}" if reported_provider == provider else None)
+        reply = _transport_reply(
+            text, served_model=reported_model, backend_id=backend,
+            runtime_kind=body.runtime_kind if live_transport else "offline_test",
+            evidence_source="sdk_response.provider_model" if live_transport and body.runtime_kind == "live" else "offline_fixture",
+        )
         return ProviderCompletion(
-            text=text,
+            text=reply,
             input_tokens=count("input_tokens", "prompt_tokens"),
             output_tokens=count("output_tokens", "completion_tokens"),
             usage_source="gate_reported" if usage else "estimated",
@@ -677,7 +709,7 @@ class FleetProviderRegistry(ProviderRegistry):
         return targets
 
     async def invoke(self, adapter: Any, request: ProviderRequest) -> Any:  # type: ignore[override]
-        output = await adapter.complete(request)
+        output = await super().invoke(adapter, request)
         if request.phase == "trinity":
             text = output.text if isinstance(output, ProviderCompletion) else str(output)
             reason = trinity_verdict_error(text)

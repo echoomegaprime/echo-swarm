@@ -12,7 +12,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CORE_WHEEL = (REPO_ROOT / "systems" / "maximalist_reconstructed_core" / "vendor"
-              / "maximalist_reconstructed-0.5.3-py3-none-any.whl")
+              / "maximalist_reconstructed-0.6.0.dev1-py3-none-any.whl")
 sys.path.insert(0, str(CORE_WHEEL))
 sys.path.insert(0, str(REPO_ROOT / "systems" / "echo_maximalist_fusion" / "src"))
 

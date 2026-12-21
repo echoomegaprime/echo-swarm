@@ -5,13 +5,15 @@
 logged in on the worker host (Codex, Claude Code, Grok; Gemini only when named), which bill a
 subscription rather than tokens.
 
-Core 0.5.3 ships ``CodexSessionAdapter``, ``ClaudeSessionAdapter`` and ``GeminiSessionAdapter`` inside
+Core 0.6 ships ``CodexSessionAdapter``, ``ClaudeSessionAdapter`` and ``GeminiSessionAdapter`` inside
 the sha-pinned wheel, so they are reused unchanged. This module adds what the wheel lacks and what a
 swarm seat needs so that one CLI cannot end a whole run:
 
 * ``GrokSessionAdapter`` - same interface as the wheel adapters.
-* ``BoundedSessionRunner`` - a deadline that terminates the CLI and raises ``ProviderError`` (the
-  core turns a bare timeout into ``UncertainCallError``, which blocks the run), a hard output bound,
+* ``DualTokenClaudeSessionAdapter`` - the wheel's Claude seat with a second-account OAuth fallback:
+  an auth-class failure on the primary account retries once on the fallback account's setup-token.
+* ``BoundedSessionRunner`` - a deadline that terminates the CLI and raises ``TimeoutError`` (the
+  core records an uncertain remote completion and blocks automatic replay), a hard output bound,
   and an allowlisted child environment: only the operating-system basics plus that CLI's own login
   location reach it, never the worker's gate, sovereign-key or API-key settings.
 * ``SessionSeatAdapter`` - fails the seat when a reply is larger than the reserved output envelope
@@ -27,6 +29,8 @@ core's own ``--session-provider`` flag does). No price is invented for them.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 import json
 import logging
 import os
@@ -35,10 +39,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from queue import Empty, Queue
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar
 
@@ -46,12 +53,14 @@ from maximalist_reconstructed import CostTable, ProviderRegistry
 from maximalist_reconstructed.config import ROLE_FAMILIES, SeatConfig, SeatRegistry
 from maximalist_reconstructed.control import estimate_tokens
 from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest
+from maximalist_reconstructed.execution import _transport_reply
 from maximalist_reconstructed.session_providers import (
     ClaudeSessionAdapter,
     CodexSessionAdapter,
     GeminiSessionAdapter,
     HostSessionAdapter,
     SessionCommandResult,
+    SessionCommandRunner,
 )
 
 SESSION_SEATS_ENV = "MAXIMALIST_SESSION_SEATS"
@@ -72,12 +81,14 @@ SESSION_HOME_ENV = "MAXIMALIST_SESSION_{cli}_HOME"
 
 SESSION_SUFFIX = "_session"
 LANE_REF_SEPARATOR = "::"  # <provider>::<model>, as fleet_lanes.LANE_SEPARATOR
-SESSION_CLIS = ("codex", "claude", "grok", "gemini", "copilot")
+SESSION_CLIS = ("codex", "claude", "grok", "gemini", "copilot", "muse")
 # Gemini is never implied: the Gemini CLI on these hosts may be configured for Vertex AI, which bills
-# a cloud project. Copilot is never implied either: its calls draw GitHub Copilot AI credits. Each is
+# a cloud project. Copilot is never implied either: its calls draw GitHub Copilot AI credits. Muse is
+# never implied for the same reason: its seats draw on the Commander's Muse subscription. Each is
 # seated only when the operator names it.
 DEFAULT_SESSION_CLIS = ("codex", "claude", "grok")
-SESSION_FAMILIES = {"codex": "openai", "claude": "anthropic", "grok": "xai", "gemini": "google"}
+SESSION_FAMILIES = {"codex": "openai", "claude": "anthropic", "grok": "xai", "gemini": "google",
+                    "muse": "meta"}
 # Copilot serves several labs' models, so its seats take the family of the model they run.
 COPILOT_MODEL_FAMILIES = (("gemini", "google"), ("mai-", "microsoft"), ("claude", "anthropic"),
                           ("gpt", "openai"), ("grok", "xai"))
@@ -88,6 +99,9 @@ DEFAULT_SESSION_MODELS: dict[str, tuple[str, ...]] = {
     "gemini": ("session-default",),
     # Verified on FORGE 2026-12-05 (Copilot CLI 1.0.77, echoomegaprime login): both Gemini 4 and MAI Code 2 answer.
     "copilot": ("gemini-4-neon", "gemini-4-carbon", "mai-code-2"),
+    # Muse serves exactly one model, pinned at the `muse serve` host's launch (PLAN-V2 route A1);
+    # the seat cycles a list of one.
+    "muse": ("muse-wonder-1.0",),
 }
 SESSION_METERING = "host_subscription_zero_marginal_cost"
 COPILOT_METERING = "github_copilot_ai_credits"
@@ -124,7 +138,12 @@ BASE_ENVIRONMENT = frozenset({
 })
 _BASE_PREFIXES = ("LC_",)
 CLI_HOME_VARIABLE = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "grok": "GROK_HOME",
-                     "copilot": "COPILOT_HOME"}
+                     "copilot": "COPILOT_HOME",
+                     # Muse keeps its config, stored sign-in and session store under its home
+                     # directory (the serve host reports museHome under HOME), so the variable a
+                     # MAXIMALIST_SESSION_MUSE_HOME override sets is HOME itself: it points the
+                     # child's whole home at the data-drive muse home, never the OS-drive one.
+                     "muse": "HOME"}
 CLI_ENVIRONMENT: dict[str, frozenset[str]] = {
     "codex": frozenset({"CODEX_HOME"}),
     # CLAUDE_CODE_OAUTH_TOKEN is Claude Code's subscription (setup-token) login, never an API key.
@@ -133,6 +152,10 @@ CLI_ENVIRONMENT: dict[str, frozenset[str]] = {
     "gemini": frozenset(),
     # Copilot signs in with the stored GitHub login under HOME; GH_TOKEN/GITHUB_TOKEN never reach it.
     "copilot": frozenset({"COPILOT_HOME"}),
+    # Muse signs in with the stored browser session under its HOME (PLAN-V2: stored session, not an
+    # API key); META_API_KEY is credential-shaped and the scrubber would drop it anyway. The entry
+    # exists so a MAXIMALIST_SESSION_MUSE_HOME override (HOME) is an allowlisted CLI variable.
+    "muse": frozenset({"HOME"}),
 }
 _SCRUBBED_ENVIRONMENT = re.compile(
     r"(_API_KEY|_SECRET|_SECRET_KEY|_AUTH_TOKEN)$|SOVEREIGN|^ECHO_SDK_"
@@ -303,10 +326,7 @@ class BoundedSessionRunner:
             )
         except (TimeoutError, asyncio.TimeoutError):
             await _terminate(process)
-            raise ProviderError(
-                f"{executable} host session call exceeded {self.timeout_seconds:.0f}s and was terminated",
-                retryable=False,
-            ) from None
+            raise TimeoutError("host session deadline elapsed; remote completion is uncertain") from None
         except BaseException:
             await _terminate(process)
             raise
@@ -509,7 +529,7 @@ class CopilotSessionAdapter(HostSessionAdapter):
             shutil.rmtree(session_folder, ignore_errors=True)
         if result.return_code != 0:
             raise self._failure(result)
-        text, answered_as, output_tokens, ran_tool = "", None, 0, False
+        text, answered_as, output_tokens, ran_tool = "", None, None, False
         for line in result.stdout.splitlines():
             try:
                 event = json.loads(line)
@@ -525,8 +545,10 @@ class CopilotSessionAdapter(HostSessionAdapter):
                 text = str(data.get("content") or "")
                 answered_as = data.get("model") or answered_as
                 tokens = data.get("outputTokens")
-                if isinstance(tokens, int) and tokens >= 0:
-                    output_tokens += tokens
+                if tokens is not None:
+                    if type(tokens) is not int or tokens < 0:
+                        raise ProviderError("Copilot returned an invalid native usage counter", retryable=False)
+                    output_tokens = (output_tokens or 0) + tokens
         if ran_tool:
             # Seat prompts carry retrieved evidence; an answer that used a tool is not used.
             raise ProviderError("Copilot host session ran a tool despite the lockdown; the seat is refused")
@@ -535,12 +557,32 @@ class CopilotSessionAdapter(HostSessionAdapter):
             raise ProviderError("Copilot host session returned no result text")
         if model is not None and answered_as and str(answered_as) != model:
             raise ProviderError(f"Copilot host session answered as {answered_as}, not the requested {model}")
-        self.last_usage = {"output_tokens": output_tokens}
+        self.last_usage = {"output_tokens": output_tokens} if output_tokens is not None else {}
         if nano_aiu is not None:
             # GitHub Copilot AI credits (1 AIU = 1 credit = $0.01) bill outside the run's cost cap; log them.
             self.last_usage["copilot_nano_aiu"] = nano_aiu
             _LOG.info("copilot.usage model=%s ai_credits=%.4f", answered_as or model, nano_aiu / 1e9)
-        return self._completion(text, {"output_tokens": output_tokens}, "copilot_session")
+        reply = _transport_reply(
+            text, served_model=answered_as, backend_id="copilot_cli",
+            runtime_kind="live" if type(self.runner) is BoundedSessionRunner else "offline_test",
+            evidence_source="copilot_jsonl.model" if type(self.runner) is BoundedSessionRunner else "offline_fixture",
+        )
+        return self._completion(reply, {"output_tokens": output_tokens} if output_tokens is not None else {}, "copilot_session")
+
+
+def _strict_session_usage(usage: Any) -> dict[str, int]:
+    if not isinstance(usage, dict):
+        return {}
+    counters = {"input_tokens", "inputTokens", "prompt_tokens", "output_tokens", "outputTokens",
+                "completion_tokens", "cached_input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"}
+    result: dict[str, int] = {}
+    for key in counters:
+        value = usage.get(key)
+        if value is not None:
+            if type(value) is not int or value < 0:
+                raise ProviderError("session adapter returned an invalid native usage counter", retryable=False)
+            result[key] = value
+    return result
 
 
 # Codex tools are switched off by config overrides, not ``--disable`` names: Codex 0.149.1 rejects a feature
@@ -618,7 +660,7 @@ class LockedDownCodexSessionAdapter(CodexSessionAdapter):
                     and item.get("type") == "agent_message" and isinstance(item.get("text"), str)):
                 messages.append(item["text"])
             if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
-                usage = {key: int(value) for key, value in event["usage"].items() if isinstance(value, (int, float))}
+                usage = _strict_session_usage(event["usage"])
         if not messages:
             raise ProviderError("Codex host session returned no final agent message")
         self.last_usage = usage
@@ -669,12 +711,606 @@ class OAuthOnlyGeminiSessionAdapter(GeminiSessionAdapter):
         return selected == {"oauth-personal"}
 
 
+# Claude Code takes its OAuth token from the env block of its config directory's settings.json in
+# preference to the process environment (verified on FORGE, 2026-12-19: a valid-shaped token placed
+# in the child env was ignored while the settings token answered, and a different config directory's
+# settings token was the one used). A second account therefore cannot be selected through the
+# runner's environment; it is selected by pointing CLAUDE_CONFIG_DIR at a directory whose
+# settings.json carries that account's token under the standard key name.
+CLAUDE_PRIMARY_TOKEN_VARIABLE = "CLAUDE_CODE_OAUTH_TOKEN"
+CLAUDE_FALLBACK_TOKEN_VARIABLE = "CLAUDE_CODE_OAUTH_TOKEN_FALLBACK"
+
+
+class _AuthClassFailure(ProviderError):
+    """Internal to the dual-token Claude adapter: the serving account's auth standing failed.
+
+    Carries the plain ProviderError the wheel's adapter would have raised, so nothing outside the
+    adapter ever sees this subclass."""
+
+    def __init__(self, error: ProviderError) -> None:
+        super().__init__(str(error), retryable=error.retryable)
+        self.provider_error = error
+
+
+def _claude_auth_failure(result: SessionCommandResult, payload: Any) -> bool:
+    """True when a failed Claude call blames the serving account's authentication standing."""
+    if isinstance(payload, dict):
+        status = payload.get("api_error_status")
+        if isinstance(status, int) and status in (401, 403):
+            return True
+        code = payload.get("api_error_code")
+        if isinstance(code, str) and ("oauth" in code.lower() or "auth" in code.lower()):
+            return True
+    combined = f"{result.stdout}\n{result.stderr}".lower()
+    return any(marker in combined for marker in (
+        "oauth_not_allowed_for_organization", "failed to authenticate", "invalid authentication",
+        "not logged in", "please log in", "unauthorized",
+    ))
+
+
+@dataclass(slots=True)
+class DualTokenClaudeSessionAdapter(ClaudeSessionAdapter):
+    """Claude seat with a second-account OAuth fallback (Bob's order, 2026-12-19).
+
+    Both setup-tokens live in the env block of the Claude config's settings.json:
+    ``CLAUDE_CODE_OAUTH_TOKEN`` (primary account) and ``CLAUDE_CODE_OAUTH_TOKEN_FALLBACK`` (the
+    second account). A call runs on the primary exactly as the wheel's adapter runs it. Only an
+    auth-class failure (the API answering 401/403 for the token, e.g. the primary organisation
+    has disabled subscription access) retries, once, on the fallback account; a usage limit, an
+    overload or any other failure raises at once, and if the fallback also fails auth the
+    primary's error is the one raised. The retry runs with ``CLAUDE_CONFIG_DIR`` pointed at a
+    private slot directory whose settings.json carries the fallback token under the standard key
+    name; the directory is created per attempt under the seat's working directory (its
+    settings.json is mode 0600) and removed when the attempt ends. Token values never reach a
+    log, an error or a completion: provenance records only the slot label, in
+    ``last_account_slot``.
+    """
+
+    settings_path: Path | None = None
+    last_account_slot: str | None = field(default=None, init=False)
+
+    async def complete(self, request: ProviderRequest) -> ProviderCompletion:
+        slots = self._token_slots()
+        if len(slots) < 2:
+            # No fallback token placed (or the settings are unreadable): the wheel's behavior,
+            # one attempt on the runner as configured.
+            try:
+                completion = await self._attempt(self.runner, request)
+            except _AuthClassFailure as failure:
+                raise failure.provider_error from None
+            if slots:
+                self.last_account_slot = slots[0][0]
+            return completion
+        primary_error: ProviderError | None = None
+        for label, token in slots:
+            try:
+                if label == "primary":
+                    completion = await self._attempt(self.runner, request)
+                else:
+                    with self._slot_runner(token) as runner:
+                        completion = await self._attempt(runner, request)
+            except _AuthClassFailure as failure:
+                if label == "primary":
+                    primary_error = failure.provider_error
+                continue
+            self.last_account_slot = label
+            if label != "primary":
+                _LOG.info(
+                    "claude session served by the %s account slot after a primary auth failure", label)
+            return completion
+        raise primary_error if primary_error is not None else ProviderError(
+            "Claude host session failed on every account slot")
+
+    async def _attempt(self, runner: SessionCommandRunner,
+                       request: ProviderRequest) -> ProviderCompletion:
+        """One call: the wheel's ClaudeSessionAdapter.complete, on the given runner."""
+        arguments = [
+            "-p", "--output-format", "json", "--permission-mode", "plan", "--tools=",
+            "--no-session-persistence", "--safe-mode", "--disable-slash-commands",
+            "--effort", "low",
+        ]
+        model = self._model_argument(request.model)
+        if model is not None:
+            arguments.extend(("--model", model))
+        result = await runner.run(
+            self.command,
+            arguments,
+            input_text=request.prompt,
+            working_directory=self.working_directory,
+        )
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            payload = None
+        if result.return_code != 0 or not isinstance(payload, dict) or payload.get("is_error") is True:
+            error = self._failure(result)
+            if _claude_auth_failure(result, payload):
+                raise _AuthClassFailure(error)
+            raise error
+        text = payload.get("result")
+        if not isinstance(text, str) or not text.strip():
+            raise ProviderError("Claude host session returned no result text")
+        usage = payload.get("usage", {})
+        self.last_usage = _strict_session_usage(usage)
+        return self._completion(text, self.last_usage, "claude_session")
+
+    def _token_slots(self) -> list[tuple[str, str]]:
+        """(slot label, token) pairs from the settings env block, primary first; values stay local."""
+        path = self.settings_path or Path.home() / ".claude" / "settings.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        env = payload.get("env") if isinstance(payload, dict) else None
+        if not isinstance(env, dict):
+            return []
+        slots: list[tuple[str, str]] = []
+        for label, variable in (("primary", CLAUDE_PRIMARY_TOKEN_VARIABLE),
+                                ("fallback", CLAUDE_FALLBACK_TOKEN_VARIABLE)):
+            value = env.get(variable)
+            if isinstance(value, str) and value.strip() and all(value != held for _, held in slots):
+                slots.append((label, value))
+        return slots
+
+    @contextlib.contextmanager
+    def _slot_runner(self, token: str):
+        """The seat's runner re-pointed at a private config directory holding ``token``.
+
+        A runner without environment overrides cannot be re-pointed; it is yielded unchanged and
+        the attempt runs on the primary configuration (the production runner always carries
+        overrides)."""
+        runner = self.runner
+        if not hasattr(runner, "environment_overrides"):
+            yield runner
+            return
+        slot_directory = Path(tempfile.mkdtemp(prefix=".account-slot-", dir=self.working_directory))
+        try:
+            settings = slot_directory / "settings.json"
+            settings.write_text(
+                json.dumps({"env": {CLAUDE_PRIMARY_TOKEN_VARIABLE: token}}), encoding="utf-8")
+            settings.chmod(0o600)
+            attempt = copy.copy(runner)
+            attempt.environment_overrides = {
+                **runner.environment_overrides, "CLAUDE_CONFIG_DIR": str(slot_directory)}
+            yield attempt
+        finally:
+            shutil.rmtree(slot_directory, ignore_errors=True)
+
+
+# Muse (Meta) speaks the Muse Session Protocol (MSP, schema version 1) through `muse serve`. The
+# seat call was originally the sessionless `model/complete` method (PLAN-V2 route A1, approved
+# 2026-12-18), but on 2026-12-20 the provider's sessionless route was proven to substitute
+# muse-spark-1.3 for the pinned muse-wonder-1.0 on this account (every other pin honored, sessions
+# unaffected; see the maximalist-reconstructed evidence record
+# .evidence/2026-12-20-muse-wonder-completion-remap.md, PR #8). Bob approved rebuilding the lane on
+# the MSP session route the same day. The wire shape below is the one the FORGE host (Muse 1.5.1)
+# answered on 2026-12-20: `initialize` requires a clientInfo, an `initialized` notification must
+# follow before any method, `session/start` takes a UUIDv7 commandId plus the modelId and binds the
+# session to that model (the start result's Session carries the bound modelId), `turn/start` takes a
+# UUIDv7 commandId and [{type: "text", text}] input parts, the reply arrives as `item/completed`
+# notifications whose item kind is `agentMessage` (its text is the accumulated reply), per-call usage
+# and the serving model arrive as `session/tokenUsage` (modelId and reportedModelId), the turn ends
+# with a `turn/completed` notification (terminal completed|failed|cancelled), and `session/leave`
+# releases the session (admission ack, then a `session/leaveCompleted` notification). A leave issued
+# immediately after a turn is rejected `commandRejected: runtime_busy` while the host settles the
+# turn; it is retryable and an immediate retry is accepted (measured 2026-12-20).
+#
+# Two sessionless constraints do NOT carry over (both probed on FORGE 2026-12-20): the
+# 12,000-character admission limit lives only on `model/complete` — session turns accepted prompts
+# of 17k, 63k and 130k characters (the model's context limit is ~1M tokens), so no caller-side
+# split/trim is needed on this route; and MSP turns carry no maxTokens field, so the seat's output
+# envelope is enforced by the caller (SessionSeatAdapter) from the reported usage, exactly as for
+# the other CLIs. The host is still launched per call, pinned to the seat's one model, with shell
+# and write disabled, and is always torn down; the session's bound model and every usage report's
+# serving model are verified against the pin, fail closed.
+MUSE_WONDER_MODEL = "muse-wonder-1.0"
+MUSE_CLIENT_INFO = {"name": "echo_fusion_worker", "version": "0.2.5"}
+# The seat is non-interactive: a mode the host already defines is selected, never constructed.
+# denyUnmatched denies anything no policy matches instead of asking a client that cannot answer;
+# with shell and write disabled at the host there is nothing for a text turn to ask about (probed
+# 2026-12-20: plain turns under denyUnmatched raise no approval or user-input requests).
+MUSE_SESSION_APPROVAL_MODE = "denyUnmatched"
+# The close phase after a turn: leave is retried inside this budget, then the host dies regardless.
+MUSE_LEAVE_BUDGET_SECONDS = 20.0
+MUSE_LEAVE_RETRY_SECONDS = 1.0
+
+
+def _uuid7() -> str:
+    """A UUIDv7 command id; the MSP host validates the version and variant bits of a commandId."""
+    millis = int(time.time() * 1000)
+    rand_a = int.from_bytes(os.urandom(2), "big") & 0x0FFF
+    rand_b = int.from_bytes(os.urandom(8), "big") & 0x3FFF_FFFF_FFFF_FFFF
+    value = (millis << 80) | (0x7 << 76) | (rand_a << 64) | (0x2 << 62) | rand_b
+    return str(uuid.UUID(int=value))
+
+
+class SubprocessMuseServeTransport:
+    """One MSP session exchange with a freshly spawned `muse serve` host over stdio.
+
+    The host is launched pinned to one model for its whole lifetime, with shell and write disabled.
+    The exchange is initialize -> initialized -> session/start (pinned model, denyUnmatched) ->
+    turn/start -> item/completed + session/tokenUsage notifications -> turn/completed ->
+    session/leave -> session/leaveCompleted. The session is closed on every path (a leave rejected
+    while the host settles the turn is retried inside a bounded budget) and the host process group
+    is always torn down when the exchange ends, whether it succeeded or not. Definite failures
+    surface as ProviderError; elapsed deadlines remain uncertain TimeoutError results.
+    """
+
+    def complete(
+        self,
+        *,
+        command: tuple[str, ...],
+        environment: dict[str, str],
+        working_directory: Path,
+        prompt: str,
+        max_output_tokens: int,
+        timeout_seconds: float,
+        oom_score_adj: int | None = 500,
+    ) -> tuple[str, str | None, dict[str, int]]:
+        # max_output_tokens is the caller's reserved envelope. MSP turns carry no output cap, so it
+        # is not sent on the wire; the caller enforces it from the usage reported here.
+        deadline = time.monotonic() + timeout_seconds
+        argv = _with_oom_score(list(command), oom_score_adj)
+        try:
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=environment,
+                cwd=str(working_directory),
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            raise ProviderError(f"muse CLI is not available: {exc.filename or command[0]}") from exc
+        except OSError as exc:
+            raise ProviderError(f"muse serve host could not be started: {exc}") from exc
+        lines: Queue[str | None] = Queue()
+
+        def _pump() -> None:
+            try:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    lines.put(line)
+            except Exception:  # noqa: BLE001 - a dead stream ends the exchange via the None sentinel
+                pass
+            lines.put(None)
+
+        threading.Thread(target=_pump, daemon=True).start()
+        session_id: str | None = None
+        turn_settled = False
+        try:
+            pinned = self._pinned_model(command)
+            self._send(process, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                 "params": {"clientInfo": MUSE_CLIENT_INFO}})
+            self._await_response(process, lines, request_id=1, deadline=deadline)
+            self._send(process, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            session_id, bound = self._start_session(process, lines, pinned=pinned, deadline=deadline)
+            if bound is not None and bound != pinned:
+                raise ProviderError(
+                    f"muse serve host bound the session to {bound} instead of the pinned {pinned}; "
+                    "refusing the session",
+                    retryable=False,
+                )
+            result = self._run_turn(process, lines, session_id=session_id, prompt=prompt,
+                                    pinned=pinned, bound=bound, deadline=deadline)
+            turn_settled = True
+            return result
+        finally:
+            if session_id is not None:
+                self._close_session(process, lines, session_id=session_id,
+                                    timeout_seconds=timeout_seconds, stop=not turn_settled)
+            self._teardown(process)
+
+    @staticmethod
+    def _pinned_model(command: tuple[str, ...]) -> str:
+        for index, part in enumerate(command):
+            if part == "--model" and index + 1 < len(command):
+                return command[index + 1]
+        raise ProviderError("muse serve command carries no --model pin to bind the session to")
+
+    def _start_session(self, process: subprocess.Popen, lines: Queue, *, pinned: str,
+                       deadline: float) -> tuple[str, str | None]:
+        self._send(process, {"jsonrpc": "2.0", "id": 2, "method": "session/start",
+                             "params": {"commandId": _uuid7(), "modelId": pinned,
+                                        "approvalMode": MUSE_SESSION_APPROVAL_MODE}})
+        result = self._await_response(process, lines, request_id=2, deadline=deadline)
+        session = result.get("session") if isinstance(result, dict) else None
+        if not isinstance(session, dict) or not isinstance(session.get("sessionId"), str):
+            raise ProviderError("muse serve host returned no session for session/start")
+        bound = session.get("modelId")
+        return session["sessionId"], bound if isinstance(bound, str) else None
+
+    def _run_turn(self, process: subprocess.Popen, lines: Queue, *, session_id: str, prompt: str,
+                  pinned: str, bound: str | None,
+                  deadline: float) -> tuple[str, str | None, dict[str, int]]:
+        self._send(process, {"jsonrpc": "2.0", "id": 3, "method": "turn/start",
+                             "params": {"commandId": _uuid7(), "sessionId": session_id,
+                                        "input": [{"type": "text", "text": prompt}]}})
+        ack = self._await_response(process, lines, request_id=3, deadline=deadline)
+        turn_id = ack.get("turnId") if isinstance(ack, dict) else None
+        if not isinstance(turn_id, str) or not turn_id:
+            raise ProviderError("muse serve host returned no turnId for turn/start")
+        texts: list[str] = []
+        usage: dict[str, int] = {}
+        reported_served: str | None = None
+        mismatch: str | None = None
+        while True:
+            message = self._next_message(process, lines, deadline=deadline)
+            params = message.get("params")
+            if not isinstance(params, dict) or params.get("sessionId") != session_id:
+                continue
+            method = message.get("method")
+            if method == "item/completed":
+                item = params.get("item")
+                if (isinstance(item, dict) and item.get("kind") == "agentMessage"
+                        and item.get("turnId") in (None, turn_id)):
+                    text = item.get("text")
+                    if isinstance(text, str):
+                        texts.append(text)
+            elif method == "session/tokenUsage":
+                if params.get("turnId") not in (None, turn_id):
+                    continue
+                for reporter in ("reportedModelId", "modelId"):
+                    reported = params.get(reporter)
+                    if isinstance(reported, str) and reported:
+                        if reported != pinned and mismatch is None:
+                            mismatch = reported
+                        reported_served = reported
+                        break
+                raw_usage = params.get("usage")
+                if isinstance(raw_usage, dict):
+                    for key in ("inputTokens", "outputTokens"):
+                        if isinstance(raw_usage.get(key), int) and raw_usage[key] >= 0:
+                            usage[key] = usage.get(key, 0) + raw_usage[key]
+            elif method == "turn/completed" and params.get("turnId") == turn_id:
+                terminal = params.get("terminal")
+                if terminal != "completed":
+                    detail = params.get("reason")
+                    error = params.get("error")
+                    if not isinstance(detail, str) or not detail:
+                        detail = error.get("message") if isinstance(error, dict) else None
+                    raise ProviderError(
+                        f"muse session turn {terminal or 'did not complete'}"
+                        + (f": {detail}" if isinstance(detail, str) and detail else "")
+                    )
+                served = mismatch if mismatch is not None else (reported_served or bound)
+                if served is None:
+                    raise ProviderError(
+                        "muse serve host never reported which model served the turn; "
+                        "refusing the response",
+                        retryable=False,
+                    )
+                return "".join(texts), served, usage
+
+    def _close_session(self, process: subprocess.Popen, lines: Queue, *, session_id: str,
+                       timeout_seconds: float, stop: bool) -> None:
+        # Best-effort by design: the verdict of the call is already made, and the host process group
+        # is torn down right after this returns either way. A leave sent while the host is still
+        # settling the turn is rejected commandRejected (runtime_busy, retryable), so retry inside
+        # the budget; any other rejection ends the attempt. Nothing here may raise.
+        budget = min(MUSE_LEAVE_BUDGET_SECONDS, max(3.0, timeout_seconds * 0.25))
+        deadline = time.monotonic() + budget
+        retry = min(MUSE_LEAVE_RETRY_SECONDS, budget / 5.0)
+        request_id = 4
+        while True:
+            request_id += 1
+            try:
+                self._send(process, {"jsonrpc": "2.0", "id": request_id, "method": "session/leave",
+                                     "params": {"commandId": _uuid7(), "sessionId": session_id,
+                                                "stop": stop}})
+                self._await_response(process, lines, request_id=request_id, deadline=deadline)
+            except ProviderError as exc:
+                if "commandRejected" not in str(exc) and "runtime_busy" not in str(exc):
+                    return
+                if time.monotonic() + retry >= deadline:
+                    return
+                time.sleep(retry)
+                continue
+            except Exception:  # noqa: BLE001 - close is best-effort; teardown is the guarantee
+                return
+            break
+        # The ack is admission only; the release lands as session/leaveCompleted. Wait out the
+        # rest of the budget for it, but never past it.
+        while time.monotonic() < deadline:
+            try:
+                message = self._next_message(process, lines, deadline=deadline)
+            except Exception:  # noqa: BLE001
+                return
+            params = message.get("params")
+            if (message.get("method") == "session/leaveCompleted" and isinstance(params, dict)
+                    and params.get("sessionId") == session_id):
+                return
+
+    @staticmethod
+    def _teardown(process: subprocess.Popen) -> None:
+        # The serve host leads its own session (start_new_session), so the whole group dies with it:
+        # a descendant that outlived the host must not outlive the seat call either.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.terminate()
+            except Exception:  # noqa: BLE001 - teardown is best-effort, the verdict is already made
+                pass
+        try:
+            process.wait(timeout=5)
+        except Exception:  # noqa: BLE001 - escalate to SIGKILL below
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    process.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                process.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _send(process: subprocess.Popen, payload: dict[str, Any]) -> None:
+        assert process.stdin is not None
+        try:
+            process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+            process.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            raise ProviderError("muse serve host closed its input stream") from exc
+
+    def _next_message(self, process: subprocess.Popen, lines: Queue, *, deadline: float) -> dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("muse serve deadline elapsed; remote completion is uncertain")
+        try:
+            line = lines.get(timeout=remaining)
+        except Empty as exc:
+            raise TimeoutError("muse serve deadline elapsed; remote completion is uncertain") from None
+        if line is None:
+            raise ProviderError("muse serve host closed the stream before completing the request")
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            return {}
+        if not isinstance(value, dict):
+            return {}
+        if "method" in value and "id" in value:
+            # A server->client request (approval/userInput). The seat is non-interactive and
+            # answers none of them; refusing unblocks the host to fail the call closed instead
+            # of waiting on a decision this client will never make.
+            self._send(process, {"jsonrpc": "2.0", "id": value["id"],
+                                 "error": {"code": -32603,
+                                           "message": "the muse seat client answers no server requests"}})
+            return {}
+        return value
+
+    def _await_response(self, process: subprocess.Popen, lines: Queue, *, request_id: int,
+                        deadline: float) -> Any:
+        # Notifications may interleave; scan until the matching response id or the deadline.
+        # Notifications seen here are dropped: the turn's own notifications are consumed by
+        # _run_turn, and no request before it emits any the caller needs.
+        while True:
+            message = self._next_message(process, lines, deadline=deadline)
+            if message.get("id") == request_id:
+                if isinstance(message.get("error"), dict):
+                    error = message["error"]
+                    raise ProviderError(
+                        f"muse serve host rejected the request: {error.get('message', error)}"
+                    )
+                result = message.get("result")
+                return result if isinstance(result, dict) else {}
+
+
+@dataclass(slots=True)
+class MuseSessionAdapter(HostSessionAdapter):
+    """Muse seat: one MSP session (start -> one turn -> leave) through a `muse serve` host.
+
+    The host is launched per call, pinned to muse-wonder-1.0, with shell and write disabled, and is
+    always torn down. The adapter serves only its pinned model: the session's bound model is
+    verified at start and the serving model reported with the turn's usage is verified per call,
+    and any response whose reported serving model differs is refused. Absent binary, absent
+    sign-in (the host then refuses the session or fails the turn, verified on FORGE 2026-12-19
+    before Bob's sign-in), host errors and empty replies are ProviderError. Deadlines preserve
+    uncertainty so the run cannot automatically replay possibly completed provider work.
+    """
+
+    command: str = "muse"
+    pinned_model: str = MUSE_WONDER_MODEL
+    transport: SubprocessMuseServeTransport = field(default_factory=SubprocessMuseServeTransport)
+
+    async def probe(self, model: str) -> bool:
+        # `muse --version` proves the binary; `muse usage` is a local auth read that exits 0 only
+        # on a stored sign-in (exit 1 "not logged in" on FORGE 2026-12-19). Neither calls a model.
+        try:
+            version = await asyncio.wait_for(
+                self.runner.run(
+                    self.command,
+                    ["--version"],
+                    input_text="",
+                    working_directory=self.working_directory,
+                ),
+                timeout=self.readiness_timeout_seconds,
+            )
+            if version.return_code != 0 or "muse" not in version.stdout.lower():
+                return False
+            usage = await asyncio.wait_for(
+                self.runner.run(
+                    self.command,
+                    ["usage"],
+                    input_text="",
+                    working_directory=self.working_directory,
+                ),
+                timeout=self.readiness_timeout_seconds,
+            )
+        except (OSError, ProviderError, TimeoutError, asyncio.TimeoutError):
+            return False
+        return usage.return_code == 0
+
+    async def complete(self, request: ProviderRequest) -> ProviderCompletion:
+        wanted = self._model_argument(request.model)
+        if wanted is not None and wanted != self.pinned_model:
+            raise ProviderError(
+                f"muse session seats serve only the pinned {self.pinned_model}; {wanted} is refused",
+                retryable=False,
+            )
+        runner = self.runner
+        environment = scrubbed_environment(
+            allowed=getattr(runner, "allowed_environment", frozenset()),
+            overrides=getattr(runner, "environment_overrides", {}),
+        )
+        timeout = float(getattr(runner, "timeout_seconds", 420.0))
+        try:
+            text, served, usage = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.transport.complete,
+                    command=(
+                        self.command,
+                        "serve",
+                        "--provider",
+                        "meta",
+                        "--model",
+                        self.pinned_model,
+                        "--disable-shell",
+                        "--disable-write",
+                    ),
+                    environment=environment,
+                    working_directory=self.working_directory,
+                    prompt=request.prompt,
+                    max_output_tokens=int(request.max_output_tokens),
+                    timeout_seconds=timeout,
+                    oom_score_adj=getattr(runner, "oom_score_adj", 500),
+                ),
+                # The transport's own deadline governs the turn; this grace covers its bounded
+                # session-close phase (leave retries) before the host is torn down.
+                timeout=timeout + MUSE_LEAVE_BUDGET_SECONDS + 10.0,
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise TimeoutError("muse session deadline elapsed; remote completion is uncertain") from exc
+        if served is not None and served != self.pinned_model:
+            raise ProviderError(
+                f"muse serve host answered as {served} instead of the pinned {self.pinned_model}; "
+                "refusing the response",
+                retryable=False,
+            )
+        if not text.strip():
+            raise ProviderError("muse serve host returned no result text")
+        self.last_usage = usage
+        live_transport = type(self.transport) is SubprocessMuseServeTransport
+        reply = _transport_reply(
+            text, served_model=served, backend_id="muse_msp:meta",
+            runtime_kind="live" if live_transport else "offline_test",
+            evidence_source="muse_msp_turn.served_model" if live_transport else "offline_fixture",
+        )
+        return self._completion(reply, _strict_session_usage(usage), "muse_session")
+
+
 _ADAPTERS: dict[str, type[HostSessionAdapter]] = {
     "codex": LockedDownCodexSessionAdapter,
-    "claude": ClaudeSessionAdapter,
+    "claude": DualTokenClaudeSessionAdapter,
     "grok": GrokSessionAdapter,
     "gemini": OAuthOnlyGeminiSessionAdapter,
     "copilot": CopilotSessionAdapter,
+    "muse": MuseSessionAdapter,
 }
 
 
@@ -708,10 +1344,10 @@ class SessionSeatAdapter:
             prompt = f"{prompt}\n\nKeep the entire response under {words} words."
         try:
             completion = await self.inner.complete(replace(request, prompt=prompt))
-        except ProviderError:
+        except (ProviderError, TimeoutError):
             raise
         except Exception as exc:  # noqa: BLE001 - CancelledError is a BaseException and still propagates
-            # A bare timeout would reach the run controller as an uncertain call and block the run; any
+            # Deadlines deliberately reach the controller as uncertain outcomes; any
             # other surprise from a CLI adapter (e.g. malformed output) must fail this seat, not the run.
             raise ProviderError(
                 f"{self.cli} host session call failed: {type(exc).__name__}", retryable=False
@@ -993,6 +1629,8 @@ class SessionSeatPlan:
                 working_directory=self.working_directory / cli,
                 runner=self.runner or self.runner_for(cli),
                 **({"command": self.commands[cli]} if cli in self.commands else {}),
+                **({"settings_path": Path(self.homes[cli]) / "settings.json"}
+                   if cli == "claude" and cli in self.homes else {}),
             )
             providers.register(name, SessionSeatAdapter(cli=cli, inner=inner))
             costs.free_providers.add(name)
@@ -1050,8 +1688,12 @@ class SessionSeatPlan:
                         "latency_ms": elapsed()}
             try:
                 completion = await adapter.complete(request)
-            except ProviderError as exc:
-                return {**base, "ok": False, "error": str(exc)[:400], "latency_ms": elapsed()}
+            except TimeoutError:
+                return {**base, "ok": False, "error": "session_completion_uncertain",
+                        "error_type": "TimeoutError", "uncertain": True, "latency_ms": elapsed()}
+            except ProviderError:
+                return {**base, "ok": False, "error": "session_provider_failed",
+                        "error_type": "ProviderError", "latency_ms": elapsed()}
         finally:
             gate.release()
         return {**base, "ok": True, "text": completion.text, "output_tokens": completion.output_tokens,

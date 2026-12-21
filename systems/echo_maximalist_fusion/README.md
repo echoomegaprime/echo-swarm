@@ -1,3 +1,7 @@
+## Current v0.6 candidate
+
+Worker 0.3.0 integrates the merged core 0.6.0.dev1. See `docs/V06_INTEGRATION.md` for current runtime, model-receipt, state, cost and activation contracts. The v0.5 smoke/service examples below are retained historical rollback instructions; use the admitted versioned release manifest for v0.6.
+
 # Echo Maximalist Fusion Brain
 
 This directory hosts the Echo Swarm worker adapter for

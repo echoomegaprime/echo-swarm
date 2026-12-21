@@ -13,7 +13,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CORE_WHEEL = (REPO_ROOT / "systems" / "maximalist_reconstructed_core" / "vendor"
-              / "maximalist_reconstructed-0.5.3-py3-none-any.whl")
+              / "maximalist_reconstructed-0.6.0.dev1-py3-none-any.whl")
 sys.path.insert(0, str(CORE_WHEEL))
 sys.path.insert(0, str(REPO_ROOT / "systems" / "echo_maximalist_fusion" / "src"))
 
@@ -32,7 +32,9 @@ from echo_fusion_worker import fleet_lanes, session_seats  # noqa: E402
 from echo_fusion_worker.portable_core import PortableCoreEngine  # noqa: E402
 from echo_fusion_worker.session_seats import (  # noqa: E402
     BoundedSessionRunner,
+    DualTokenClaudeSessionAdapter,
     GrokSessionAdapter,
+    MuseSessionAdapter,
     OAuthOnlyGeminiSessionAdapter,
     SessionSeatAdapter,
     SessionSeatPlan,
@@ -383,12 +385,11 @@ def test_a_descendant_that_outlives_the_cli_is_killed_with_its_group(tmp_path: P
         pytest.fail("the grandchild outlived the session CLI")
 
 
-def test_runner_timeout_terminates_the_cli_and_raises_a_provider_error(tmp_path: Path) -> None:
+def test_runner_timeout_terminates_the_cli_and_preserves_uncertain_completion(tmp_path: Path) -> None:
     started = time.monotonic()
-    with pytest.raises(ProviderError, match="exceeded 1s and was terminated") as raised:
+    with pytest.raises(TimeoutError, match="remote completion is uncertain"):
         _python("import time; time.sleep(60)", timeout=1.0, cwd=tmp_path)
-    assert time.monotonic() - started < 20 and raised.value.retryable is False
-    assert not isinstance(raised.value, TimeoutError)
+    assert time.monotonic() - started < 20
 
 
 def test_runner_bounds_output_and_reports_a_missing_command(tmp_path: Path) -> None:
@@ -440,9 +441,11 @@ def test_seat_adapter_fails_the_seat_on_overrun_timeout_and_os_errors() -> None:
     assert "above the reserved 2048" in str(reported) and reported.retryable is False
     estimated = fail(ProviderCompletion(text="y" * 9000, usage_source="estimated"), cap=1024)  # 9000 bytes / 3
     assert "measured 3000 output tokens" in str(estimated)
-    for error in (TimeoutError(), OSError("spawn failed")):
-        raised = fail(error)
-        assert type(error).__name__ in str(raised) and not isinstance(raised, TimeoutError)
+    with pytest.raises(TimeoutError):
+        asyncio.run(SessionSeatAdapter("codex", _Inner(TimeoutError())).complete(
+            _request("codex_session", "session-default")))
+    raised = fail(OSError("spawn failed"))
+    assert "OSError" in str(raised) and not isinstance(raised, TimeoutError)
     assert fail(ProviderError("codex host session call failed with exit code 1")).retryable is False
 
 
@@ -659,7 +662,7 @@ def test_usage_limit_on_one_cli_opens_only_that_circuit(tmp_path: Path) -> None:
 
     async def scenario() -> list[str]:
         for seat_id in ("seat_02", "seat_12"):
-            with pytest.raises(ProviderError, match="codex host session call failed"):
+            with pytest.raises(ProviderError, match="provider call failed"):
                 await _attempt(controller, providers, "codex_session", "session-default", seat_id)
         with pytest.raises(ProviderCircuitOpen, match="codex_session"):
             await _attempt(controller, providers, "codex_session", "session-default", "seat_22")
@@ -702,9 +705,9 @@ def test_cli_timeout_and_oversized_reply_fail_one_seat_without_blocking_the_run(
     controller = _controller(costs)
 
     async def scenario() -> str:
-        with pytest.raises(ProviderError, match="terminated"):
+        with pytest.raises(ProviderError, match="provider call failed"):
             await _attempt(controller, providers, "claude_session", "sonnet", "seat_06")
-        with pytest.raises(ProviderError, match="above the reserved 2048"):
+        with pytest.raises(ProviderError, match="provider call failed"):
             await _attempt(controller, providers, "grok_session", "grok-4.7", "seat_09")
         return await _attempt(controller, providers, "codex_session", "session-default", "seat_02")
 
@@ -729,7 +732,7 @@ def test_gemini_on_vertex_is_refused_at_call_time_before_the_cli_starts(tmp_path
     inner.runner = runner = FakeRunner(SessionCommandResult(0, json.dumps({"response": "gemini answer"}), ""))
     inner.settings_path = settings
     controller = _controller(costs)
-    with pytest.raises(ProviderError, match="not on the personal OAuth login"):
+    with pytest.raises(ProviderError, match="provider call failed"):
         asyncio.run(_attempt(controller, providers, "gemini_session", "session-default"))
     assert runner.calls == [] and [call.status for call in controller.ledger.calls] == ["failed"]
     settings.write_text(json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}}), encoding="utf-8")
@@ -1196,8 +1199,439 @@ def test_production_drop_in_fits_its_own_run_output_cap(tmp_path: Path, monkeypa
             "MAXIMALIST_MAX_OUTPUT_TOKENS")
     engine = _runtime(tmp_path, monkeypatch, **{name: environment[name] for name in keep})
     plan = engine.session_seats
-    assert plan.clis == ("codex", "grok", "claude", "copilot") and plan.seat_count == 16
+    assert plan.clis == ("codex", "claude", "copilot", "muse") and plan.seat_count == 16
     cap = engine._policy(object()).max_output_tokens
     first_pass = sum(max(plan.output_tokens, 1024) if seat.provider.endswith("_session") else 1024
                      for seat in engine.registry.seats)
     assert first_pass <= cap // 2, (first_pass, cap)
+
+
+# ------------------------------------------------------------------ Muse adapter
+class StubMuseTransport:
+    """Scripted MuseServeTransport: records the exchange, never starts a process."""
+
+    def __init__(self, result=None, error: Exception | None = None) -> None:
+        self.result = result if result is not None else (
+            "muse answer", "muse-wonder-1.0", {"inputTokens": 11, "outputTokens": 7})
+        self.error = error
+        self.calls: list[dict] = []
+
+    def complete(self, *, command, environment, working_directory, prompt, max_output_tokens,
+                 timeout_seconds, oom_score_adj=500):
+        self.calls.append({"command": tuple(command), "environment": dict(environment),
+                           "working_directory": Path(working_directory), "prompt": prompt,
+                           "max_output_tokens": max_output_tokens,
+                           "timeout_seconds": timeout_seconds, "oom_score_adj": oom_score_adj})
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class QueueRunner(FakeRunner):
+    """FakeRunner that answers each call with the next scripted result."""
+
+    def __init__(self, results) -> None:
+        super().__init__()
+        self.results = list(results)
+
+    async def run(self, executable, arguments, *, input_text, working_directory):
+        self.calls.append({"executable": executable, "arguments": list(arguments),
+                           "input_text": input_text, "working_directory": Path(working_directory)})
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def test_muse_is_named_only_with_the_meta_family_and_a_pinned_default_model() -> None:
+    assert session_seats.requested_session_clis("muse") == ("muse",)
+    assert "muse" not in session_seats.DEFAULT_SESSION_CLIS
+    assert session_seats.session_family("muse", "muse-wonder-1.0") == "meta"
+    assert session_seats.session_provider_name("muse") == "muse_session"
+    assert session_seats.is_session_provider("muse_session")
+    assert session_seats._session_models(("muse",), raw="") == {"muse": ("muse-wonder-1.0",)}
+
+
+def test_muse_home_override_points_the_child_home_at_the_muse_home() -> None:
+    commands, homes = session_seats._session_locations(
+        ("muse",),
+        source={"MAXIMALIST_SESSION_MUSE_BIN": "/mnt/forge_d/muse/bin/muse",
+                "MAXIMALIST_SESSION_MUSE_HOME": "/mnt/forge_d/muse/home"},
+    )
+    assert commands == {"muse": "/mnt/forge_d/muse/bin/muse"}
+    assert homes == {"muse": "/mnt/forge_d/muse/home"}
+    environment = session_seats.scrubbed_environment(
+        source={"PATH": "/usr/bin", "HOME": "/home/forge", "META_API_KEY": "never-the-childs"},
+        allowed=frozenset({"HOME"}),
+        overrides={"HOME": "/mnt/forge_d/muse/home"},
+    )
+    assert environment["HOME"] == "/mnt/forge_d/muse/home"
+    assert "META_API_KEY" not in environment
+
+
+def test_muse_adapter_serves_the_pinned_model_through_a_locked_down_serve_host(tmp_path: Path) -> None:
+    transport = StubMuseTransport()
+    adapter = MuseSessionAdapter(working_directory=tmp_path / "muse", runner=FakeRunner(),
+                                 transport=transport)
+    completion = asyncio.run(adapter.complete(_request("muse_session", "muse-wonder-1.0", cap=6144)))
+    assert completion.text == "muse answer"
+    assert completion.output_tokens == 7
+    assert completion.usage_source == "muse_session"
+    (call,) = transport.calls
+    assert call["command"] == ("muse", "serve", "--provider", "meta", "--model", "muse-wonder-1.0",
+                               "--disable-shell", "--disable-write")
+    # MSP turns carry no output cap on the wire, so the seat's own reservation travels to the
+    # transport unchanged; the caller enforces it from the reported usage.
+    assert call["max_output_tokens"] == 6144
+
+
+def test_muse_adapter_refuses_an_unpinned_request_and_a_wrong_served_model(tmp_path: Path) -> None:
+    adapter = MuseSessionAdapter(working_directory=tmp_path / "muse", runner=FakeRunner(),
+                                 transport=StubMuseTransport())
+    with pytest.raises(ProviderError):
+        asyncio.run(adapter.complete(_request("muse_session", "muse-spark-1.1")))
+    wrong = MuseSessionAdapter(
+        working_directory=tmp_path / "muse2", runner=FakeRunner(),
+        transport=StubMuseTransport(result=("answer", "muse-spark-1.1", {})))
+    with pytest.raises(ProviderError):
+        asyncio.run(wrong.complete(_request("muse_session", "muse-wonder-1.0")))
+
+
+def test_muse_adapter_fails_closed_on_host_failure_and_empty_text(tmp_path: Path) -> None:
+    failed = MuseSessionAdapter(
+        working_directory=tmp_path / "muse", runner=FakeRunner(),
+        transport=StubMuseTransport(
+            error=ProviderError("muse model/complete failed: no model serves this host")))
+    with pytest.raises(ProviderError):
+        asyncio.run(failed.complete(_request("muse_session", "muse-wonder-1.0")))
+    empty = MuseSessionAdapter(
+        working_directory=tmp_path / "muse2", runner=FakeRunner(),
+        transport=StubMuseTransport(result=("  ", "muse-wonder-1.0", {})))
+    with pytest.raises(ProviderError):
+        asyncio.run(empty.complete(_request("muse_session", "muse-wonder-1.0")))
+
+
+# The real transport against a fake `muse` executable that speaks the MSP session protocol: the
+# lifecycle (bind verification, close on success AND failure, busy-leave retries, no process leak)
+# is exercised end to end without a signed-in host.
+FAKE_MUSE_HOST = r'''
+import json
+import os
+import sys
+
+STATE = os.environ["FAKE_MUSE_STATE"]
+BIND = os.environ.get("FAKE_MUSE_BIND_MODEL", "muse-wonder-1.0")
+SERVED = os.environ.get("FAKE_MUSE_SERVED_MODEL", BIND)
+TEXT = os.environ.get("FAKE_MUSE_TEXT", "muse answer")
+TERMINAL = os.environ.get("FAKE_MUSE_TERMINAL", "completed")
+LEAVE_BUSY = int(os.environ.get("FAKE_MUSE_LEAVE_BUSY", "0"))
+OMIT_MODEL = os.environ.get("FAKE_MUSE_OMIT_MODEL") == "1"
+SESSION_ID = "fake-session-1"
+TURN_ID = "fake-turn-1"
+leave_attempts = 0
+
+with open(STATE, "a", encoding="utf-8") as fh:
+    fh.write(f"pid {os.getpid()}\n")
+
+
+def record(line):
+    with open(STATE, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def send(payload):
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    try:
+        msg = json.loads(raw)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    if method:
+        record(method)
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"],
+              "result": {"serverInfo": {"name": "muse", "version": "1.5.1"}}})
+    elif method == "session/start":
+        session = {"sessionId": SESSION_ID, "providerId": "meta", "status": "idle"}
+        if not OMIT_MODEL:
+            session["modelId"] = BIND
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"session": session, "viewCursor": "v1"}})
+    elif method == "turn/start":
+        send({"jsonrpc": "2.0", "id": msg["id"],
+              "result": {"commandId": msg["params"]["commandId"], "turnId": TURN_ID,
+                         "disposition": "started", "startedNewTurn": True, "status": "accepted"}})
+        usage = {"sessionId": SESSION_ID, "turnId": TURN_ID,
+                 "usage": {"inputTokens": 11, "outputTokens": 7}}
+        if not OMIT_MODEL:
+            usage["modelId"] = SERVED
+            usage["reportedModelId"] = SERVED
+        send({"jsonrpc": "2.0", "method": "session/tokenUsage", "params": usage})
+        send({"jsonrpc": "2.0", "method": "item/completed",
+              "params": {"sessionId": SESSION_ID,
+                         "item": {"id": "i1", "kind": "agentMessage", "status": "completed",
+                                  "text": TEXT, "turnId": TURN_ID}}})
+        params = {"sessionId": SESSION_ID, "turnId": TURN_ID, "terminal": TERMINAL}
+        if TERMINAL != "completed":
+            params["error"] = {"message": "the turn blew up"}
+        send({"jsonrpc": "2.0", "method": "turn/completed", "params": params})
+    elif method == "session/leave":
+        leave_attempts += 1
+        if leave_attempts <= LEAVE_BUSY:
+            send({"jsonrpc": "2.0", "id": msg["id"],
+                  "error": {"code": -32030,
+                            "message": "session/leave command rejected: runtime_busy",
+                            "data": {"kind": "commandRejected", "retryable": True}}})
+        else:
+            send({"jsonrpc": "2.0", "id": msg["id"],
+                  "result": {"commandId": msg["params"]["commandId"], "status": "accepted"}})
+            send({"jsonrpc": "2.0", "method": "session/leaveCompleted",
+                  "params": {"sessionId": SESSION_ID, "commandId": msg["params"]["commandId"],
+                             "outcome": "released"}})
+'''
+
+
+def _fake_muse(tmp_path: Path, **scenario: str):
+    script = tmp_path / "fake_muse.py"
+    script.write_text(FAKE_MUSE_HOST, encoding="utf-8")
+    state = tmp_path / "fake_muse_state.log"
+    environment = dict(os.environ)
+    environment["FAKE_MUSE_STATE"] = str(state)
+    for key, value in scenario.items():
+        environment[f"FAKE_MUSE_{key}"] = value
+    command = (sys.executable, str(script), "serve", "--provider", "meta", "--model",
+               "muse-wonder-1.0", "--disable-shell", "--disable-write")
+    return command, environment, state
+
+
+def _fake_muse_state(state: Path) -> tuple[int, list[str]]:
+    lines = state.read_text(encoding="utf-8").splitlines()
+    pid = int(lines[0].split()[1])
+    return pid, lines[1:]
+
+
+def _assert_process_gone(pid: int) -> None:
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"fake muse host process {pid} survived the transport call")
+
+
+def _run_fake_muse(tmp_path: Path, **scenario: str):
+    command, environment, state = _fake_muse(tmp_path, **scenario)
+    transport = session_seats.SubprocessMuseServeTransport()
+    return transport, command, environment, state
+
+
+def test_muse_session_transport_completes_a_turn_and_closes_the_session(tmp_path: Path) -> None:
+    transport, command, environment, state = _run_fake_muse(tmp_path)
+    text, served, usage = transport.complete(
+        command=command, environment=environment, working_directory=tmp_path,
+        prompt="Reply with the single word: ready", max_output_tokens=6144, timeout_seconds=30.0)
+    assert text == "muse answer"
+    assert served == "muse-wonder-1.0"
+    assert usage == {"inputTokens": 11, "outputTokens": 7}
+    pid, methods = _fake_muse_state(state)
+    assert methods == ["initialize", "initialized", "session/start", "turn/start", "session/leave"]
+    _assert_process_gone(pid)
+
+
+def test_muse_session_transport_refuses_a_session_bound_to_another_model(tmp_path: Path) -> None:
+    transport, command, environment, state = _run_fake_muse(tmp_path, BIND_MODEL="muse-spark-1.3")
+    with pytest.raises(ProviderError, match="bound the session to muse-spark-1.3"):
+        transport.complete(
+            command=command, environment=environment, working_directory=tmp_path,
+            prompt="hello", max_output_tokens=1024, timeout_seconds=30.0)
+    pid, methods = _fake_muse_state(state)
+    # The prompt never reaches a wrongly bound session, and the session is still closed.
+    assert "turn/start" not in methods
+    assert methods[-1] == "session/leave"
+    _assert_process_gone(pid)
+
+
+def test_muse_session_transport_reports_the_model_that_actually_served(tmp_path: Path) -> None:
+    transport, command, environment, state = _run_fake_muse(tmp_path, SERVED_MODEL="muse-spark-1.3")
+    text, served, _usage = transport.complete(
+        command=command, environment=environment, working_directory=tmp_path,
+        prompt="hello", max_output_tokens=1024, timeout_seconds=30.0)
+    assert text == "muse answer"
+    # The adapter refuses on this value; the transport's job is to report it faithfully.
+    assert served == "muse-spark-1.3"
+    pid, methods = _fake_muse_state(state)
+    assert methods[-1] == "session/leave"
+    _assert_process_gone(pid)
+
+
+def test_muse_session_transport_closes_the_session_when_the_turn_fails(tmp_path: Path) -> None:
+    transport, command, environment, state = _run_fake_muse(tmp_path, TERMINAL="failed")
+    with pytest.raises(ProviderError, match="the turn blew up"):
+        transport.complete(
+            command=command, environment=environment, working_directory=tmp_path,
+            prompt="hello", max_output_tokens=1024, timeout_seconds=30.0)
+    pid, methods = _fake_muse_state(state)
+    assert methods == ["initialize", "initialized", "session/start", "turn/start", "session/leave"]
+    _assert_process_gone(pid)
+
+
+def test_muse_session_transport_retries_a_busy_leave_until_released(tmp_path: Path) -> None:
+    transport, command, environment, state = _run_fake_muse(tmp_path, LEAVE_BUSY="2")
+    text, served, _usage = transport.complete(
+        command=command, environment=environment, working_directory=tmp_path,
+        prompt="hello", max_output_tokens=1024, timeout_seconds=30.0)
+    assert (text, served) == ("muse answer", "muse-wonder-1.0")
+    pid, methods = _fake_muse_state(state)
+    assert methods.count("session/leave") == 3
+    _assert_process_gone(pid)
+
+
+def test_muse_session_transport_refuses_when_no_model_is_ever_reported(tmp_path: Path) -> None:
+    transport, command, environment, state = _run_fake_muse(tmp_path, OMIT_MODEL="1")
+    with pytest.raises(ProviderError, match="never reported which model"):
+        transport.complete(
+            command=command, environment=environment, working_directory=tmp_path,
+            prompt="hello", max_output_tokens=1024, timeout_seconds=30.0)
+    pid, _methods = _fake_muse_state(state)
+    _assert_process_gone(pid)
+
+
+def test_muse_probe_needs_the_binary_and_a_stored_signin(tmp_path: Path) -> None:
+    def probe(results) -> bool:
+        adapter = MuseSessionAdapter(working_directory=tmp_path / "muse", runner=QueueRunner(results))
+        return asyncio.run(adapter.probe("muse-wonder-1.0"))
+
+    version = SessionCommandResult(0, "Muse 1.5.1 (1.5.1-R11278.1)", "")
+    assert probe([version, SessionCommandResult(0, "tier: muse-high-usage", "")]) is True
+    assert probe([version, SessionCommandResult(1, "", "muse usage: not logged in")]) is False
+    assert probe([SessionCommandResult(1, "", "missing binary")]) is False
+
+
+def test_muse_plan_registers_a_free_muse_session_provider(tmp_path: Path) -> None:
+    plan = SessionSeatPlan(clis=("muse",), models={"muse": ("muse-wonder-1.0",)}, seats_per_cli=4,
+                           concurrency=2, timeout_seconds=60.0, output_tokens=2048,
+                           working_directory=tmp_path / "state")
+    providers, costs = ProviderRegistry(), CostTable(rates=[], free_providers=set())
+    plan.register(providers, costs)
+    assert plan.provider_names == ("muse_session",)
+    assert plan.seat_count == 4
+    assert "muse_session" in costs.free_providers
+    seat_adapter = providers.adapter_for("muse_session")
+    assert isinstance(seat_adapter, SessionSeatAdapter)
+    assert isinstance(seat_adapter.inner, MuseSessionAdapter)
+
+
+# ------------------------------------------------------------------ Claude dual-token fallback
+_PRIMARY_TOKEN = "primary-synthetic-token"
+_FALLBACK_TOKEN = "fallback-synthetic-token"
+
+
+def _claude_settings(tmp_path: Path, *, primary: str | None = _PRIMARY_TOKEN,
+                     fallback: str | None = _FALLBACK_TOKEN) -> Path:
+    env: dict[str, str] = {}
+    if primary is not None:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = primary
+    if fallback is not None:
+        env["CLAUDE_CODE_OAUTH_TOKEN_FALLBACK"] = fallback
+    path = tmp_path / "claude-settings.json"
+    path.write_text(json.dumps({"env": env}), encoding="utf-8")
+    return path
+
+
+def _claude_ok(text: str = "answer") -> SessionCommandResult:
+    return SessionCommandResult(0, json.dumps(
+        {"result": text, "is_error": False, "usage": {"input_tokens": 3, "output_tokens": 2}}), "")
+
+
+def _claude_auth_failure(return_code: int, status: int) -> SessionCommandResult:
+    payload: dict = {"is_error": True, "api_error_status": status}
+    if status == 403:
+        payload["api_error_code"] = "oauth_not_allowed_for_organization"
+        payload["result"] = "Your organization has disabled Claude subscription access for Claude Code"
+    else:
+        payload["api_error_code"] = None
+        payload["result"] = "Failed to authenticate. API Error: 401 OAuth access token is invalid."
+    return SessionCommandResult(return_code, json.dumps(payload), "")
+
+
+class SlotAwareFakeRunner:
+    """A FakeRunner that also carries environment overrides, so a re-pointed copy is observable.
+
+    Records, per call, the token held by the config directory the call was pointed at (None for
+    the primary configuration). The scripted results and the call log are shared with copies."""
+
+    def __init__(self, results: list) -> None:
+        self.results = list(results)
+        self.environment_overrides: dict[str, str] = {}
+        self.calls: list[dict] = []
+
+    async def run(self, executable, arguments, *, input_text, working_directory):
+        config_directory = self.environment_overrides.get("CLAUDE_CONFIG_DIR")
+        slot_token = None
+        if config_directory:
+            env = json.loads(
+                (Path(config_directory) / "settings.json").read_text(encoding="utf-8"))["env"]
+            slot_token = env["CLAUDE_CODE_OAUTH_TOKEN"]
+        self.calls.append({"arguments": list(arguments), "slot_token": slot_token})
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def _dual_token_adapter(tmp_path: Path, runner: SlotAwareFakeRunner, **settings) -> DualTokenClaudeSessionAdapter:
+    return DualTokenClaudeSessionAdapter(
+        working_directory=tmp_path / "claude", runner=runner,
+        settings_path=_claude_settings(tmp_path, **settings))
+
+
+def test_claude_dual_token_primary_success_never_touches_the_fallback(tmp_path: Path) -> None:
+    runner = SlotAwareFakeRunner([_claude_ok()])
+    adapter = _dual_token_adapter(tmp_path, runner)
+    completion = asyncio.run(adapter.complete(_request("claude_session", "claude-opus-5-5")))
+    assert completion.text == "answer" and completion.usage_source == "claude_session"
+    assert len(runner.calls) == 1 and runner.calls[0]["slot_token"] is None
+    assert adapter.last_account_slot == "primary"
+
+
+def test_claude_dual_token_auth_failure_retries_once_on_the_fallback_account(tmp_path: Path) -> None:
+    runner = SlotAwareFakeRunner([_claude_auth_failure(1, 403), _claude_ok("fallback answer")])
+    adapter = _dual_token_adapter(tmp_path, runner)
+    completion = asyncio.run(adapter.complete(_request("claude_session", "claude-opus-5-5")))
+    assert completion.text == "fallback answer"
+    assert [call["slot_token"] for call in runner.calls] == [None, _FALLBACK_TOKEN]
+    assert adapter.last_account_slot == "fallback"
+    assert not list((tmp_path / "claude").glob(".account-slot-*"))  # the slot directory is removed
+
+
+def test_claude_dual_token_both_accounts_down_surfaces_the_primary_error(tmp_path: Path) -> None:
+    runner = SlotAwareFakeRunner([_claude_auth_failure(1, 403), _claude_auth_failure(2, 401)])
+    adapter = _dual_token_adapter(tmp_path, runner)
+    with pytest.raises(ProviderError) as raised:
+        asyncio.run(adapter.complete(_request("claude_session", "claude-opus-5-5")))
+    assert "exit code 1" in str(raised.value)  # the primary's error, not the fallback's exit code 2
+    assert len(runner.calls) == 2
+
+
+def test_claude_dual_token_non_auth_failure_never_falls_back(tmp_path: Path) -> None:
+    runner = SlotAwareFakeRunner(
+        [SessionCommandResult(1, "", "You have reached your usage limit for this week.")])
+    adapter = _dual_token_adapter(tmp_path, runner)
+    with pytest.raises(ProviderError):
+        asyncio.run(adapter.complete(_request("claude_session", "claude-opus-5-5")))
+    assert len(runner.calls) == 1
+
+
+def test_claude_dual_token_without_a_fallback_token_is_the_wheel_behavior(tmp_path: Path) -> None:
+    runner = SlotAwareFakeRunner([_claude_auth_failure(1, 403)])
+    adapter = _dual_token_adapter(tmp_path, runner, fallback=None)
+    with pytest.raises(ProviderError) as raised:
+        asyncio.run(adapter.complete(_request("claude_session", "claude-opus-5-5")))
+    assert "exit code 1" in str(raised.value) and len(runner.calls) == 1
