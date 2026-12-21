@@ -18,6 +18,7 @@ import {
   PRIVATE_OAUTH_EDITION,
   REMOTE_PROVIDER_SECRET_FIELDS,
 } from "./edition";
+import { CATALOG_GENERATION, reconcileSavedPicks } from "./picks-migration";
 
 function persistableKeys(keys: ProviderKeys): ProviderKeys {
   if (!PRIVATE_OAUTH_EDITION) return keys;
@@ -43,12 +44,16 @@ export interface FleetLive {
   forgeMs?: number;
   temperMs?: number;
   env: Partial<Record<KeyField, boolean>>;
+  /** Seats answered on CLI OAuth logins through the fusion worker (private edition). */
+  session?: ModelId[];
 }
 
 interface SwarmState {
   keys: ProviderKeys;
   auth: AuthModes;
   picks: Picks;
+  /** Catalog generation the saved picks belong to (see picks-migration.ts). */
+  catalogGeneration: string;
   live: FleetLive;
   host: ModelId;
   seats: ModelId[];
@@ -106,6 +111,7 @@ export const useSwarm = create<SwarmState>()(
         keys: {},
         auth: { ...DEFAULT_AUTH },
         picks: {},
+        catalogGeneration: CATALOG_GENERATION,
         live: { grok: false, github: false, forge: false, temper: false, env: {} },
         host: "grok",
         seats: [...DEFAULT_SEATS],
@@ -250,6 +256,7 @@ export const useSwarm = create<SwarmState>()(
         keys: persistableKeys(s.keys),
         auth: s.auth,
         picks: s.picks,
+        catalogGeneration: s.catalogGeneration,
         host: s.host,
         seats: s.seats,
         mode: s.mode,
@@ -264,6 +271,7 @@ export const useSwarm = create<SwarmState>()(
         return {
           ...current,
           ...saved,
+          ...reconcileSavedPicks(saved),
           keys: persistableKeys(saved.keys ?? {}),
         };
       },
@@ -273,6 +281,7 @@ export const useSwarm = create<SwarmState>()(
 
 export function isConnected(id: ModelId, keys: ProviderKeys, live: FleetLive): boolean {
   const def = MODELS[id];
+  if (live.session?.includes(id)) return true;
   if (id === "grok") return Boolean(keys.grok?.trim()) || live.grok;
   if (id === "github") return Boolean(keys.github?.trim()) || live.github;
   if (id === "gpt") {

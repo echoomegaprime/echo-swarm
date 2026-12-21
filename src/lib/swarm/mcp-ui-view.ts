@@ -276,6 +276,8 @@ pre{margin:6px 0 0;font:12px/1.45 var(--mono);white-space:pre-wrap;overflow-wrap
   if(window.ResizeObserver) new ResizeObserver(resize).observe(document.body);
 
   window.addEventListener("message",function(ev){
+    // Only the embedding host may answer requests or deliver tool/context payloads.
+    if(ev.source!==window.parent) return;
     var m=ev.data; if(!m||m.jsonrpc!=="2.0") return;
     if(m.id!==undefined&&!m.method&&pending[m.id]){ var p=pending[m.id]; delete pending[m.id]; if(m.error) p.reject(m.error); else p.resolve(m.result); return; }
     if(m.method==="ui/notifications/tool-input"||m.method==="ui/notifications/tool-input-partial"){ toolInput=(m.params&&m.params.arguments)||toolInput; if(!lastResult){ app.textContent=""; app.appendChild(header("Swarm working",[chip("waiting for models","warn")])); resize(); } }

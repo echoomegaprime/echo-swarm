@@ -1,0 +1,23 @@
+{
+  "profile": "MAXIMALIST_RECONSTRUCTED",
+  "historical_parity": false,
+  "version": "0.6.0.dev1",
+  "source_repository": "echoomegaprime/maximalist-reconstructed",
+  "source_branch": "main",
+  "source_revision": "ceb5ec947b7a9c903a23bf79f0535304067232a6",
+  "artifact": {
+    "path": "vendor/maximalist_reconstructed-0.6.0.dev1-py3-none-any.whl",
+    "bytes": 151102,
+    "sha256": "15b1ef42fbea2e930017790c58f7ba99aa2a6b47b06324959521e874743a51ca"
+  },
+  "acceptance": {
+    "independent_unit_tests_passed": 265,
+    "critical_journey": "passed",
+    "clean_install_outside_checkout": "passed",
+    "wheel_source_files_verified_against_merge": 34,
+    "configured_seat_count": 40,
+    "live_provider_verification": "pending admitted deployment and real-provider verification"
+  },
+  "previous_artifact_provenance": "SOURCE_PROVENANCE.v053.json",
+  "integration_boundary": "Additive v0.6 worker adapter; original recovered echo_fusion source and historical wheels remain. Configuration and offline tests are not live execution evidence."
+}

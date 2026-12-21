@@ -119,14 +119,40 @@ test("council view draws every model, fused result and Trinity voice without run
   });
   t.after(() => vite.close());
   const { COUNCIL_VIEW_HTML } = await vite.ssrLoadModule("/src/lib/swarm/mcp-ui-view.ts");
-  const page = await browser.newPage();
+  const hostPage = await browser.newPage();
+  await hostPage.setContent('<iframe id="council-view" title="Council view"></iframe>');
+  const view = await hostPage.$("#council-view");
+  const page = await view.contentFrame();
+  assert(page, "the test view must have a distinct embedding parent");
   await page.setContent(COUNCIL_VIEW_HTML);
   const text = () => page.locator("#app").innerText();
 
-  // The real host path: a tool-result notification.
-  await page.evaluate(
+  const initialText = await text();
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const outsider = document.createElement("iframe");
+    const marker = "UNTRUSTED_WINDOW_RESULT_FIXTURE";
+    const timer = setTimeout(() => reject(new Error("forged-source fixture was not delivered")), 5000);
+    function received(event) {
+      if (event.source !== outsider.contentWindow || event.data?.fixture !== marker) return;
+      clearTimeout(timer);
+      window.removeEventListener("message", received);
+      outsider.remove();
+      resolve();
+    }
+    window.addEventListener("message", received);
+    const forged = {
+      jsonrpc: "2.0", fixture: marker, method: "ui/notifications/tool-result",
+      params: { structuredContent: { operation: "think", answer: marker } },
+    };
+    outsider.srcdoc = `<script>parent.postMessage(${JSON.stringify(forged)}, "*")</script>`;
+    document.body.appendChild(outsider);
+  }));
+  assert.equal(await text(), initialText, "a different window must not replace the host's view");
+
+  // The real host path: a notification from the distinct embedding parent.
+  await hostPage.evaluate(
     (result) =>
-      window.postMessage(
+      document.querySelector("#council-view").contentWindow.postMessage(
         { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: result },
         "*",
       ),
