@@ -152,6 +152,10 @@ class SeatResult(BaseModel):
     latency_ms: int = 0
     cost_usd: float = 0.0
     error: str | None = None
+    # Providers expose this on every response.  Keep it with the result instead
+    # of making a cap-truncated answer indistinguishable from a complete one.
+    finish_reason: str | None = None
+    output_tokens_observed: int | None = None
 
 
 class FusionCandidate(BaseModel):
@@ -226,6 +230,11 @@ class RunState(BaseModel):
     budget: Budget = Field(default_factory=Budget)
     memory_reads: list[str] = Field(default_factory=list)
     completed_seat_ids: list[str] = Field(default_factory=list)
+    # Durable call evidence for observers and recovery.  Entries are deliberately
+    # primitive JSON so every StateStore can persist them without a migration.
+    call_ledger: list[dict[str, Any]] = Field(default_factory=list)
+    fusion_views_by_pass: list[dict[str, Any]] = Field(default_factory=list)
+    truncation_detected: bool = False
     updated_at: float = Field(default_factory=time.time)
 
     def touch(self, phase: RunPhase | None = None) -> None:

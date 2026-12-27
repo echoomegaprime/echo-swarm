@@ -6,6 +6,10 @@ import pytest
 
 from echo_fusion.arbitration import merge_replication, score_clusters
 from echo_fusion.schemas import Evidence, EvidenceKind, Finding, VerifyStatus
+from echo_fusion.adapters import (FakeMemory, HashEmbedder, InMemoryStateStore,
+                                  JsonFindingExtractor, KeywordContradictor,
+                                  ScriptedModelAdapter)
+from echo_fusion.engine import FusionEngine
 from echo_fusion_worker import live_adapters
 from echo_fusion_worker.app import create_app
 
@@ -99,3 +103,40 @@ def test_unverified_external_evidence_is_capped() -> None:
     assert unverified.reliability() == 0.45
     assert verified.reliability() == 1.0
     assert contradicted.reliability() < unverified.reliability()
+
+
+def test_truncated_trinity_view_is_persisted_and_forces_abstention() -> None:
+    async def exercise() -> None:
+        class TruncatingModel(ScriptedModelAdapter):
+            async def call(self, **kwargs):  # type: ignore[no-untyped-def]
+                response = await super().call(**kwargs)
+                if kwargs["seat_id"] == "trinity:NYX":
+                    response.update(text="TRUNCATED_VIEW", finish_reason="length",
+                                    output_tokens_observed=2048)
+                return response
+
+        model = TruncatingModel({"planner": '["subproblem"]',
+                                 "trinity:fusion": '{"answer":"answer","confidence":0.99}',
+                                 "__default__": '{"findings":[{"claim":"evidence"}]}'})
+        store = InMemoryStateStore()
+        engine = FusionEngine(
+            model=model, extractor=JsonFindingExtractor(), embedder=HashEmbedder(),
+            contradictor=KeywordContradictor(), memory=FakeMemory(), store=store,
+            seats=[{"id": "seat", "model": "test", "role": "reasoner"}],
+            trinity=[{"name": "THORNE", "model": "test", "role": "integrator"},
+                     {"name": "NYX", "model": "test", "role": "reasoner"}],
+            planner_seat={"id": "planner", "model": "test", "role": "planner"},
+            max_fusion_passes=1,
+        )
+        result = await engine.run("test")
+        state = await store.load(result.run_id)
+        assert result.abstained
+        assert result.provenance["truncation_detected"] is True
+        assert any(call["finish_reason"] == "length" for call in state.call_ledger)
+        assert state.fusion_views_by_pass[0]["views"][1] == {
+            "seat_id": "trinity:NYX", "kept": False, "reason": "length"}
+        fusion_prompts = [item["prompt"] for item in model.prompts
+                          if item["seat_id"] == "trinity:fusion"]
+        assert all("TRUNCATED_VIEW" not in prompt for prompt in fusion_prompts)
+
+    asyncio.run(exercise())

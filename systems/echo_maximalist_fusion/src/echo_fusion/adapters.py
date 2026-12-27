@@ -23,8 +23,9 @@ log = logging.getLogger("echo_fusion.adapters")
 class ModelAdapter(Protocol):
     async def call(self, *, seat_id: str, model: str, role: str, prompt: str,
                    context: dict[str, Any], timeout: float) -> dict[str, Any]:
-        """Return {'text': str, 'cost_usd': float}. Must not raise for a provider
-        error — return {'error': str} so the engine can isolate the seat."""
+        """Return text/cost plus optional finish_reason and output_tokens_observed.
+        Must not raise for a provider error — return {'error': str} so the engine
+        can isolate the seat."""
         ...
 
 
