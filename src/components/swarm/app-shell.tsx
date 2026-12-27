@@ -50,6 +50,7 @@ export function SwarmApp() {
           forgeMs: s.forgeMs,
           temperMs: s.temperMs,
           env: s.env ?? {},
+          session: s.session ?? [],
         });
       } catch {
         const s = await getProviderStatus();
@@ -59,6 +60,7 @@ export function SwarmApp() {
           forge: s.forge,
           temper: s.temper,
           env: s.env ?? {},
+          session: s.session ?? [],
         });
       }
     }
