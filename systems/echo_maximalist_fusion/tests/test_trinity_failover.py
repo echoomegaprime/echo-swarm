@@ -355,13 +355,15 @@ def test_full_40_offline_finishes_with_one_unavailable_family_and_healthy_judges
     engine, state, _, _ = _round(tmp_path, monkeypatch, _FakeSession(GOOD), {})
     fake = DeterministicFakeProvider()
     unavailable = engine.registry.seats[0]
+    affected = {s.id for s in engine.registry.seats if s.independence_group == unavailable.independence_group}
+    assert 1 < len(affected) < 40
     attempted = []
 
     class Offline:
         async def complete(self, request):
             if request.phase == "independent":
                 attempted.append(request.seat_id)
-                if request.seat_id == unavailable.id:
+                if request.seat_id in affected:
                     raise ProviderError("GPU capacity", status_code=503)
             return await fake.complete(request)
 
@@ -372,9 +374,9 @@ def test_full_40_offline_finishes_with_one_unavailable_family_and_healthy_judges
     assert saved.status == "completed" and result is not None
     assert len(saved.selected_seat_ids) == 40
     assert len(saved.first_pass) == 40
-    assert unavailable.id in attempted
+    assert affected.issubset(attempted)
     assert sum(c.status == "failed" and c.error_type == "LaneUnavailable"
-               for c in saved.execution_ledger.calls) == 1
+               for c in saved.execution_ledger.calls) == len(affected)
     assert saved.fusion_passes >= 1 and saved.candidate.answer
 
 def test_budget_stop_finalizes_and_preserves_the_answer(tmp_path, monkeypatch):
@@ -417,3 +419,24 @@ def test_failed_judge_is_not_reused_for_later_verification(tmp_path, monkeypatch
     with pytest.raises(ProviderError):
         asyncio.run(engine._call(state, replace(judge, id="seat_09"), prompt="verify", context={}, phase="verify"))
     assert session.calls == 1
+
+def test_adapter_timeout_retires_judge_without_masking_controller_timeout(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from maximalist_reconstructed.control import UncertainCallError
+
+    session = _FakeSession(TimeoutError("adapter timed out"))
+    engine, state, judge, gate = _round(tmp_path, monkeypatch, session, {NEMOTRON: _BACKUP})
+    for _ in range(2):
+        assert asyncio.run(engine._call(state, judge, prompt="judge", context={}, phase="trinity")) == GOOD
+    assert session.calls == 1 and gate.calls == [NEMOTRON, NEMOTRON]
+
+    async def stall(request):
+        await asyncio.sleep(5)
+
+    session.complete = stall
+    limited = replace(state, run_id="run_timeout", execution_ledger=type(state.execution_ledger)(),
+                      budget_policy=replace(state.budget_policy, request_timeout_seconds=0.01))
+    engine.state_store.save(limited)
+    with pytest.raises(UncertainCallError):
+        asyncio.run(engine._call(limited, judge, prompt="judge", context={}, phase="trinity"))
+    assert len(limited.execution_ledger.uncertain_calls) == 1 and len(gate.calls) == 2

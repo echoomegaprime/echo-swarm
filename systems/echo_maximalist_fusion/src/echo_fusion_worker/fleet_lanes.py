@@ -708,11 +708,13 @@ class FleetProviderRegistry(ProviderRegistry):
     async def invoke(self, adapter: Any, request: ProviderRequest) -> Any:  # type: ignore[override]
         try:
             output = await adapter.complete(request)
-        except (httpx.TimeoutException, ProviderError) as exc:
+        except (httpx.TimeoutException, TimeoutError, ProviderError) as exc:
+            # A timeout raised by the adapter is distinct from outer wait_for
+            # cancellation. CancelledError must reach the core's uncertain ledger.
             if active_ledger.get() is None:
                 raise
             status = getattr(exc, "status_code", None)
-            if (isinstance(exc, httpx.TimeoutException) or status in {408, 429, 503, 504}
+            if (isinstance(exc, (httpx.TimeoutException, TimeoutError)) or status in {408, 429, 503, 504}
                     or re.search(r"quota|usage limit|subscription limit|rate.limit|timed? ?out|"
                                  r"before the deadline|\b(408|429|503|504)\b", str(exc), re.I)):
                 LOG.info("Lane unavailable for this run", extra={"event": "fleet_lane_unavailable",
