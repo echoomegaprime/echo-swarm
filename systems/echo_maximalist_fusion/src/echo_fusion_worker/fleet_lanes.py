@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -34,6 +35,7 @@ from maximalist_reconstructed.config import ROLE_FAMILIES, SeatConfig, SeatRegis
 from maximalist_reconstructed.control import PricingRate
 from maximalist_reconstructed.providers import ProviderCompletion, ProviderError, ProviderRequest, ProviderTarget
 
+from .round_guard import LaneUnavailable, active_ledger, judge_timeout
 from .session_seats import (
     SESSION_METERING,
     TRINITY_JSON_INSTRUCTION,
@@ -75,6 +77,7 @@ _REASONING_EFFORT_RULES: tuple[tuple[str, str, str], ...] = (
 )
 
 
+LOG = logging.getLogger(__name__)
 OUTPUT_FLOOR_ENV = "MAXIMALIST_FLEET_REASONING_OUTPUT_TOKENS"
 # Lanes that ration small caps into pure reasoning (GPT-6 Astra: 512/1024 -> empty text on a 20K-token
 # Trinity prompt, 2048 -> 0 reasoning + full answer). They get a larger reserved envelope per call; the
@@ -87,6 +90,7 @@ _OUTPUT_FLOOR_RULES: tuple[tuple[str, str, str], ...] = (
     # quarantine). At 2048 they answer with < 700 completion tokens.
     (r"^deepseek$", r"deepseek-v4-pro|deepseek-reasoner", "2048"),
     (r"^(fireworks|together)$", r"minimax-m3", "2048"),
+    (r"^fireworks$", r"(^|/)kimi-k3(?:$|[-.])", "4096"),
     (r"^fireworks$", r"nemotron-3-ultra|qwen3p8-max|gpt-oss", "2048"),
     # Gemini thinking flash lanes: the gate does not bound thinking tokens by max_tokens, so a 512-token
     # seat reservation is overrun (2026-12-03 run_62e628f9: gemini-2.5-flash 764 -> BudgetExceeded aborted
@@ -547,6 +551,7 @@ class FleetGateAdapter:
              "max_tokens": int(request.max_output_tokens), "temperature": 0 if trinity else 0.3,
              "purpose": POOL_PURPOSE if is_pool_lane(provider) else f"maximalist_fleet:{request.phase}:{request.seat_id}",
              "allow_reroute": False, **lane_call_controls(provider, model)},
+            **({"timeout": judge_timeout(prompt)} if trinity else {}),
             reason=f"MAXIMALIST fleet_live seat {request.seat_id} ({request.role}) via lane {provider}/{model}",
         )
         if not body.get("ok"):
@@ -646,6 +651,30 @@ class FleetProviderRegistry(ProviderRegistry):
         super().__init__(**kwargs)
         self.roster = roster
 
+    def run_targets(self, request: ProviderRequest, ledger: Any) -> list[ProviderTarget]:
+        targets = super().targets_for(request)
+        # Keep all 40 seat assignments. Independent seats retain their own CLI
+        # circuit policy, even if several use the same provider and model.
+        if ledger is None:
+            return targets
+        excluded = {(c.provider, c.model) for c in ledger.calls
+                    if c.status == "failed" and c.error_type == LaneUnavailable.__name__
+                    and (request.phase == "trinity" or c.phase == "trinity")}
+        targets = [t for t in targets if (t.provider, t.model) not in excluded]
+        if request.phase != "trinity":
+            return targets
+        previous = next(((c.provider, c.model) for c in reversed(ledger.calls)
+                         if c.seat_id == request.seat_id and c.phase == "trinity"
+                         and c.status == "completed"), None)
+        targets.sort(key=lambda t: (t.provider, t.model) != previous)
+        return targets
+
+    def targets_for(self, request: ProviderRequest) -> list[ProviderTarget]:
+        targets = self.run_targets(request, active_ledger.get())
+        if not targets:
+            raise LaneUnavailable("no remaining eligible lane for this seat", retryable=False)
+        return targets
+
     def fallback_targets_for(self, request: ProviderRequest) -> list[Any]:
         if request.phase == "trinity":
             return self.judge_backup_targets(request)
@@ -677,7 +706,20 @@ class FleetProviderRegistry(ProviderRegistry):
         return targets
 
     async def invoke(self, adapter: Any, request: ProviderRequest) -> Any:  # type: ignore[override]
-        output = await adapter.complete(request)
+        try:
+            output = await adapter.complete(request)
+        except (httpx.TimeoutException, ProviderError) as exc:
+            if active_ledger.get() is None:
+                raise
+            status = getattr(exc, "status_code", None)
+            if (isinstance(exc, httpx.TimeoutException) or status in {408, 429, 503, 504}
+                    or re.search(r"quota|usage limit|subscription limit|rate.limit|timed? ?out|"
+                                 r"before the deadline|\b(408|429|503|504)\b", str(exc), re.I)):
+                LOG.info("Lane unavailable for this run", extra={"event": "fleet_lane_unavailable",
+                         "seat_id": request.seat_id, "phase": request.phase, "status": status})
+                raise LaneUnavailable("lane unavailable for this run", retryable=False,
+                                      status_code=status) from exc
+            raise
         if request.phase == "trinity":
             text = output.text if isinstance(output, ProviderCompletion) else str(output)
             reason = trinity_verdict_error(text)

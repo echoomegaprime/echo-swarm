@@ -216,3 +216,204 @@ def test_health_lists_the_backup_judges(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("MAXIMALIST_SESSION_SEATS", "codex")
     meta = PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off").metadata
     assert meta["trinity_backups"] == [NEMOTRON]
+
+# Offline run-level regressions. No SDK, CLI or model is contacted.
+def _round(tmp_path, monkeypatch, session, bodies):
+    from echo_fusion_worker.portable_core import PortableCoreEngine
+    from maximalist_reconstructed.state import RunState
+
+    roster = _roster(tmp_path)
+    monkeypatch.setenv("MAXIMALIST_FLEET_ROSTER", str(roster.path))
+    monkeypatch.setenv("MAXIMALIST_SESSION_SEATS", "codex")
+    worker = PortableCoreEngine(runtime="fleet_live", state_dir=tmp_path / "state", capability_profile="off")
+    worker.providers, gate = _registry(roster, bodies, session)
+    engine = worker._engine(worker._policy(None))
+    judge = next(s for s in engine.registry.trinity if s.provider == "codex_session")
+    state = RunState(run_id="run_resilience", objective="objective", caller_context={},
+                     budget_policy=engine.budget_policy, selected_trinity_ids=[judge.id])
+    engine.state_store.save(state)
+    return engine, state, judge, gate
+
+
+_BACKUP = {"ok": True, "text": GOOD, "provider": "fireworks",
+           "model": "accounts/fireworks/models/nemotron-3-ultra-nvfp4"}
+
+
+@pytest.mark.parametrize("message", ["subscription usage limit reached", "quota exceeded", "timed out"])
+def test_replacement_keeps_chair_even_after_resume(tmp_path, monkeypatch, message):
+    from dataclasses import replace
+
+    session = _FakeSession(ProviderError(message))
+    engine, state, judge, gate = _round(tmp_path, monkeypatch, session, {NEMOTRON: _BACKUP})
+
+    async def call(run):
+        return await engine._call(run, judge, prompt="fuse", context={}, phase="trinity")
+
+    assert asyncio.run(call(state)) == GOOD
+    restored = engine.state_store.load(state.run_id)
+    # Resume uses a fresh engine and the same shared provider registry.
+    engine = type(engine)(providers=engine.providers, memory=engine.memory, registry=engine.registry,
+                          state_store=engine.state_store, cost_table=engine.cost_table,
+                          budget_policy=state.budget_policy)
+    assert asyncio.run(call(restored)) == GOOD
+    assert session.calls == 1 and gate.calls == [NEMOTRON, NEMOTRON]
+    assert restored.execution_ledger.calls_started == 3
+    fresh = replace(state, run_id="run_other", execution_ledger=type(state.execution_ledger)())
+    session.text = GOOD
+    engine.state_store.save(fresh)
+    assert asyncio.run(call(fresh)) == GOOD
+    assert session.calls == 2 and len(gate.calls) == 2
+
+
+def test_timed_out_backup_not_retried(tmp_path, monkeypatch):
+    import httpx
+
+    session = _FakeSession(ProviderError("quota exceeded"))
+    engine, state, judge, gate = _round(tmp_path, monkeypatch, session, {NEMOTRON: _BACKUP})
+    roster = engine.providers.roster
+    slow = _lane("xai::grok-4.7", judge_verified=True, family="openai")
+    roster.lanes.append(slow)
+    roster.pins.insert(0, slow["ref"])
+    engine.cost_table = roster.cost_table()
+    engine.cost_table.free_providers.add("codex_session")
+    original = gate.invoke
+
+    async def fail_once(capability, params, **kwargs):
+        if params["model"] == "grok-4.7":
+            gate.calls.append(slow["ref"])
+            raise httpx.ReadTimeout("slow")
+        return await original(capability, params, **kwargs)
+
+    gate.invoke = fail_once
+    for _ in range(2):
+        assert asyncio.run(engine._call(state, judge, prompt="fuse", context={}, phase="trinity")) == GOOD
+    assert gate.calls == [slow["ref"], NEMOTRON, NEMOTRON]
+
+
+def test_judge_timeout_scales_and_normal_seat_keeps_default(tmp_path):
+    from dataclasses import replace
+
+    gate = _FakeGate({NEMOTRON: _BACKUP})
+    seen = []
+    original = gate.invoke
+
+    async def observe(*args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return await original(*args, **kwargs)
+
+    gate.invoke = observe
+    adapter = fleet_lanes.FleetGateAdapter(_roster(tmp_path), gate=gate)
+    request = _judge(fleet_lanes.FLEET_PROVIDER, NEMOTRON)
+    for phase, size in [("independent", 120000), ("trinity", 60), ("trinity", 120000), ("trinity", 900000)]:
+        asyncio.run(adapter.complete(replace(request, phase=phase, prompt="x" * size)))
+    assert seen[0] is None
+    assert 120 <= seen[1] < seen[2] <= seen[3] <= 900
+
+
+def test_kimi_reasoning_reserve_is_applied_before_dispatch(tmp_path):
+    providers, _ = _registry(_roster(tmp_path), {})
+    for phase in ("independent", "trinity"):
+        _, resolved = providers.prepare(_judge("fleet_gate", "fireworks::accounts/fireworks/models/kimi-k3", phase))
+        assert resolved.max_output_tokens >= 4096
+    _, ordinary = providers.prepare(_judge("fleet_gate", "xai::grok-4.7", "independent"))
+    assert ordinary.max_output_tokens == 1024
+
+
+@pytest.mark.parametrize("dimension,limit", [("max_input_tokens", 1000), ("max_calls", 1),
+                                             ("max_output_tokens", 7000), ("max_estimated_cost_usd", 0.001)])
+def test_final_pass_is_admitted_as_a_whole_or_keeps_prior_answer(tmp_path, monkeypatch, dimension, limit):
+    from dataclasses import replace
+    from maximalist_reconstructed.fusion import FusionCandidate
+
+    session = _FakeSession(GOOD)
+    engine, state, _, gate = _round(tmp_path, monkeypatch, session, {NEMOTRON: _BACKUP})
+    state.budget_policy = replace(state.budget_policy, **{dimension: limit})
+    state.selected_trinity_ids = [s.id for s in engine.registry.trinity]
+    state.caller_context = {"large": "x" * 3000}
+    state.fusion_passes = 2
+    prior = FusionCandidate(answer="grounded earlier answer", confidence=0.7, supported_claims=["evidence"],
+                            weak_claims=["verify"], unresolved=[])
+    state.candidate = prior
+    asyncio.run(engine._recursive_fusion(state, pause_after=None))
+    assert state.candidate is prior and state.fusion_passes == 2
+    assert not state.execution_ledger.calls and session.calls == 0 and not gate.calls
+
+def test_quota_on_independent_seat_also_protects_its_judge(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    session = _FakeSession(ProviderError("subscription limit until reset"))
+    engine, state, judge, gate = _round(tmp_path, monkeypatch, session, {NEMOTRON: _BACKUP})
+    with pytest.raises(ProviderError):
+        asyncio.run(engine._call(state, replace(judge, id="seat_09"), prompt="seat", context={}, phase="independent"))
+    assert asyncio.run(engine._call(state, judge, prompt="judge", context={}, phase="trinity")) == GOOD
+    assert session.calls == 1 and gate.calls == [NEMOTRON]
+
+
+def test_full_40_offline_finishes_with_one_unavailable_family_and_healthy_judges(tmp_path, monkeypatch):
+    from maximalist_reconstructed.providers import DeterministicFakeProvider
+
+    engine, state, _, _ = _round(tmp_path, monkeypatch, _FakeSession(GOOD), {})
+    fake = DeterministicFakeProvider()
+    unavailable = engine.registry.seats[0]
+    attempted = []
+
+    class Offline:
+        async def complete(self, request):
+            if request.phase == "independent":
+                attempted.append(request.seat_id)
+                if request.seat_id == unavailable.id:
+                    raise ProviderError("GPU capacity", status_code=503)
+            return await fake.complete(request)
+
+    for name in engine.providers.registered_names:
+        engine.providers.register(name, Offline())
+    result = asyncio.run(engine.run("Compare choices with evidence", run_id="run_40_offline"))
+    saved = engine.state_store.load("run_40_offline")
+    assert saved.status == "completed" and result is not None
+    assert len(saved.selected_seat_ids) == 40
+    assert len(saved.first_pass) == 40
+    assert unavailable.id in attempted
+    assert sum(c.status == "failed" and c.error_type == "LaneUnavailable"
+               for c in saved.execution_ledger.calls) == 1
+    assert saved.fusion_passes >= 1 and saved.candidate.answer
+
+def test_budget_stop_finalizes_and_preserves_the_answer(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from maximalist_reconstructed.fusion import FusionCandidate
+
+    engine, state, _, gate = _round(tmp_path, monkeypatch, _FakeSession(GOOD), {})
+    state.last_completed_phase = "fusion_pass"
+    state.fusion_passes = 2
+    state.candidate = FusionCandidate("kept", 0.7, ["prior"], ["verify"], [])
+    state.budget_policy = replace(state.budget_policy, max_input_tokens=5)
+    engine.state_store.save(state)
+    asyncio.run(engine._drive(state, pause_after=None))
+    saved = engine.state_store.load(state.run_id)
+    assert saved.status == "completed" and saved.candidate.answer == "kept"
+    assert saved.fusion_passes == 2 and not gate.calls and not saved.execution_ledger.calls
+
+
+def test_no_first_answer_or_actual_overrun_still_blocks(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from maximalist_reconstructed.control import BudgetExceeded
+    from maximalist_reconstructed.fusion import FusionCandidate
+
+    engine, state, _, _ = _round(tmp_path, monkeypatch, _FakeSession(GOOD), {})
+    state.budget_policy = replace(state.budget_policy, max_input_tokens=5)
+    with pytest.raises(BudgetExceeded):
+        asyncio.run(engine._recursive_fusion(state, pause_after=None))
+    state.fusion_passes = 1
+    state.candidate = FusionCandidate("earlier", 0.7, [], [], [])
+    state.execution_ledger.budget_exceeded_reason = "prior overrun"
+    with pytest.raises(BudgetExceeded, match="prior overrun"):
+        asyncio.run(engine._recursive_fusion(state, pause_after=None))
+
+def test_failed_judge_is_not_reused_for_later_verification(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    session = _FakeSession(ProviderError("quota exceeded"))
+    engine, state, judge, _ = _round(tmp_path, monkeypatch, session, {NEMOTRON: _BACKUP})
+    assert asyncio.run(engine._call(state, judge, prompt="judge", context={}, phase="trinity")) == GOOD
+    with pytest.raises(ProviderError):
+        asyncio.run(engine._call(state, replace(judge, id="seat_09"), prompt="verify", context={}, phase="verify"))
+    assert session.calls == 1

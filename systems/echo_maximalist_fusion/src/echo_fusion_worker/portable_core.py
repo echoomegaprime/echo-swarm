@@ -432,7 +432,12 @@ class PortableCoreEngine:
         )
 
     def _engine(self, policy: BudgetPolicy) -> FusionEngine:
-        return FusionEngine(
+        engine_type = FusionEngine
+        if self.runtime == "fleet_live":
+            from .round_guard import FleetFusionEngine
+
+            engine_type = FleetFusionEngine
+        return engine_type(
             providers=self.providers,
             memory=self.memory,
             registry=self.registry,
